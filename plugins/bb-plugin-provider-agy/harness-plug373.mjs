@@ -512,6 +512,7 @@ chmodSync(bannerFake, 0o755);
 const orderly = spawn(process.execPath, [shimBin, "acp"], {
   env: {
     ...process.env,
+    AGY_SHIM_ADMISSION_MODE: "direct",
     AGY_SHIM_REAL_BIN: bannerFake,
     AGY_SHIM_EVENTS: eventsFile,
     AGY_SHIM_CONTROL: join(eDir, "ctl1.ndjson"),
@@ -539,6 +540,7 @@ check(
 const dying = spawn(process.execPath, [shimBin, "acp"], {
   env: {
     ...process.env,
+    AGY_SHIM_ADMISSION_MODE: "direct",
     AGY_SHIM_REAL_BIN: fakeDie,
     AGY_SHIM_EVENTS: eventsFile,
     AGY_SHIM_CONTROL: join(eDir, "ctl2.ndjson"),

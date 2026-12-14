@@ -1,5 +1,6 @@
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
 
+import { AgyAccountPoolSection } from "./src/AgyAccountPoolSection.js";
 import { AgySafetySection } from "./src/AgySafetySection.js";
 
 /**
@@ -52,5 +53,12 @@ export default definePluginApp((app) => {
     description:
       "How to install and sign in to the agy CLI, and what a thread on this provider may do once you have.",
     component: AgySafetySection,
+  });
+  app.slots.settingsSection({
+    id: "agy-account-pool",
+    title: "Antigravity Account Pool",
+    description:
+      "Manage account priority, selection strategy, switch threshold, and live Gemini / Claude (3P) quotas.",
+    component: AgyAccountPoolSection,
   });
 });

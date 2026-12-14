@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { installTeardown, trackedMkdtemp } from "./harness-teardown.mjs";
+import { mutatePoolState } from "./src/pool-state.ts";
 installTeardown();
 
 const root = trackedMkdtemp(join(tmpdir(), "agy-acp-"));
@@ -46,6 +47,8 @@ for (const label of ["a1", "a2", "a3", "a4"]) {
   writeFileSync(join(cli, "antigravity-oauth-token"), '{"auth_method":"consumer"}\n');
 }
 writeFileSync(join(root, "accounts", "a2", "proxy"), "http://proxy-a2:9\n");
+mutatePoolState(root, { kind: "reorder", labels: ["a1", "a2", "a3", "a4"] });
+mutatePoolState(root, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
 
 const transcriptLines = () =>
   existsSync(join(root, "transcript.ndjson"))
@@ -73,7 +76,15 @@ const writeShared = (l) => {
 };
 const cool = (label, untilIn) => {
   const l = ledger();
-  l.accounts[label] = { ...(l.accounts[label] ?? { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null }), cooldownUntilMs: Date.now() + untilIn, lastError: "test" };
+  const until = Date.now() + untilIn;
+  const prev = l.accounts[label] ?? {};
+  l.accounts[label] = {
+    ...prev,
+    cooldownUntilMs: until,
+    quotaCooldowns: { ...(prev.quotaCooldowns ?? {}), gemini: until, "3p": until },
+    cooldownUpdatedAtMs: Date.now(),
+    lastError: "test",
+  };
   writeShared(l);
 };
 const say = (...a) => process.stderr.write(`${a.join(" ")}\n`);
@@ -354,7 +365,17 @@ check("interaction/resolved-on-release", lifecycle !== undefined,
 // --- scenario 9: two parallel threads on one account -----------------------
 {
   const l = ledger();
-  for (const a of ["a1", "a2", "a3", "a4"]) l.accounts[a].cooldownUntilMs = 0;
+  for (const a of ["a1", "a2", "a3", "a4"]) {
+    l.accounts[a] = {
+      ...(l.accounts[a] ?? {}),
+      enabled: true,
+      cooldownUntilMs: 0,
+      quotaCooldowns: {},
+      wholeAccountCooldownUntilMs: 0,
+      parkedUntilMs: 0,
+      lastError: null,
+    };
+  }
   writeShared(l);
 }
 start(50, "t3");
@@ -402,8 +423,11 @@ check("authdead/resume-sibling", true, "");
 
 // d2) resume on a LIVE owner → generic bridge issues a real session/load
 // (makes subagents/session-load-injected a non-vacuous check).
+const liveT1Ptid = messages
+  .filter((m) => m.method === "thread/identity" && m.params?.threadId === "t1")
+  .at(-1)?.params?.providerThreadId ?? ptidOf("t1");
 threadReqIds.t1r = 165;
-resume(165, "t1r", ptidOf("t1"));
+resume(165, "t1r", liveT1Ptid);
 await waitFor(() => replies(165).length === 1, 20000, "t1r live resume");
 await waitFor(() => transcriptLines().some((l) => l.method === "session/load"), 20000, "session/load reaches fake");
 
@@ -541,7 +565,7 @@ setInterval(() => {}, 1000);
   // must leave it alone (its ppid is a live node, not init/systemd).
   const liveShim = spawn(process.execPath, [join(root, "acp-shim.mjs"), "acp"], {
     stdio: ["pipe", "ignore", "inherit"],
-    env: { ...process.env, AGY_SHIM_REAL_BIN: shim, AGY_SHIM_THREAD_ID: "live-probe", AGY_DISABLE_SUBAGENTS: "0" },
+    env: { ...process.env, AGY_SHIM_ADMISSION_MODE: "direct", AGY_SHIM_REAL_BIN: shim, AGY_SHIM_THREAD_ID: "live-probe", AGY_DISABLE_SUBAGENTS: "0" },
   });
   // A fresh bridge instance re-runs start() — the reaper inside it must reap
   // the planted orphan tree and ignore every live shim.
@@ -562,14 +586,15 @@ setInterval(() => {}, 1000);
 // or thread/resume parks the account and moves the thread to a free
 // sibling — never a silent stay on the dead session.
 const resetAcpPool = () => {
-  const l = ledger();
   for (const a of ["a1", "a2", "a3", "a4"]) {
-    l.accounts[a] = { cooldownUntilMs: 0,
-      lastUsedMs: a === "a1" ? 0 : 1_700_000_000_000, lastError: null };
-    delete l.accounts[a].parkedReason;
-    delete l.accounts[a].ineligibleAtMs;
+    mutatePoolState(root, { kind: "unpark", label: a });
+    mutatePoolState(root, { kind: "clearCooldown", label: a, group: "all" });
+    mutatePoolState(root, { kind: "setEnabled", label: a, enabled: true });
   }
-  writeShared(l);
+  mutatePoolState(root, { kind: "reorder", labels: ["a1", "a2", "a3", "a4"] });
+  mutatePoolState(root, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
+  try { unlinkSync(join(root, "accounts-overlay.json")); } catch { /* absent */ }
+  try { unlinkSync(join(root, "conversations-state.json")); } catch { /* absent */ }
 };
 const handoffHomes = () => transcriptLines()
   .filter((l) => l.method === "session/prompt" &&
@@ -628,7 +653,7 @@ resetAcpPool();
 {
   const l = ledger();
   for (const a of ["a2", "a3", "a4"]) {
-    l.accounts[a] = { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000,
+    l.accounts[a] = { ...(l.accounts[a] ?? {}), cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000,
       lastError: "x", ineligibleAtMs: 1, parkedReason: "tos-disabled" };
   }
   writeShared(l);
@@ -696,7 +721,7 @@ resetAcpPool();
   {
     const l = ledger();
     for (const a of ["a1", "a2", "a3", "a4"]) {
-      l.accounts[a] = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: "x",
+      l.accounts[a] = { ...(l.accounts[a] ?? {}), cooldownUntilMs: 0, lastUsedMs: 0, lastError: "x",
         ineligibleAtMs: 1, parkedReason: "tos-disabled" };
     }
     writeShared(l);
@@ -820,7 +845,20 @@ resetAcpPool();
   {
     const l = ledger();
     l.conversations[tpw1Ptid] = "a1";
-    l.accounts.a1 = { cooldownUntilMs: Date.now() + 1_500, lastUsedMs: Date.now(), lastError: "Individual quota reached. Resets in 2s." };
+    const until = Date.now() + 1_500;
+    l.accounts.a1 = {
+      ...(l.accounts.a1 ?? {}),
+      enabled: true,
+      order: 1,
+      priority: 1,
+      cooldownUntilMs: until,
+      quotaCooldowns: { gemini: until },
+      wholeAccountCooldownUntilMs: 0,
+      parkedUntilMs: 0,
+      cooldownUpdatedAtMs: Date.now(),
+      lastUsedMs: Date.now(),
+      lastError: "Individual quota reached. Resets in 2s.",
+    };
     writeShared(l);
   }
   const sibNewsBeforePw2 = news("a2").length + news("a3").length + news("a4").length;

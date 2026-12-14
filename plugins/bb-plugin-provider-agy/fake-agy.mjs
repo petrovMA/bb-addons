@@ -32,7 +32,7 @@
  * result with the matching refusal text.
  */
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 
 const conversationId =
@@ -99,7 +99,17 @@ if (
   process.argv.includes("-p") &&
   process.argv[process.argv.indexOf("-p") + 1] === "/usage"
 ) {
-  const usageMap = JSON.parse(process.env.AGY_FAKE_USAGE_BY_LABEL ?? "null");
+  let ctl = {};
+  if (process.env.AGY_FAKE_CONTROL) {
+    try {
+      ctl = JSON.parse(readFileSync(process.env.AGY_FAKE_CONTROL, "utf8"));
+    } catch {}
+  }
+  const usageMap =
+    ctl.usageByLabel ?? JSON.parse(process.env.AGY_FAKE_USAGE_BY_LABEL ?? "null");
+  if ((ctl.recordUsageProbe === true || process.env.AGY_FAKE_RECORD_USAGE_PROBE === "1") && transcript !== null) {
+    appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __usage: true })}\n`);
+  }
   const payload =
     usageMap !== null && typeof usageMap === "object" && usageMap[homeLabel] !== undefined
       ? usageMap[homeLabel]

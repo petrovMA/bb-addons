@@ -51,6 +51,10 @@ const fakeSrc =
 process.env.AGY_FAKE_TRANSCRIPT = transcript;
 process.env.AGY_FAKE_RECORD_ENV = "HOME,HTTPS_PROXY,XDG_CACHE_HOME";
 process.env.AGY_CLIPROXY = "0";
+// §11 п.6 below expects a quota to move m1 to a sibling at once. Since
+// ADR-0072 a window under 15 minutes is waited out on the same account, which
+// would hold the fake's 4-second window on m1; harness-acp opts out the same way.
+process.env.AGY_PRESERVE_CONTEXT_MAX_WAIT_MS = "0";
 process.env.AGY_FAKE_CONTROL = join(root, "control.json");
 writeFileSync(process.env.AGY_FAKE_CONTROL, "{}\n");
 const setControl = (obj) => {

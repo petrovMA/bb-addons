@@ -683,6 +683,32 @@ Importing tokens from third-party tools (`scripts/import-accounts.mjs`)
 keeps working, but a native sign-in is the safer path: the credential is
 then only ever used by Google's own binary.
 
+#### Account pool UI and CLI (`bb provider-agy-pool`)
+
+The **Antigravity Account Pool** settings section (`agy-account-pool`) and the
+`bb provider-agy-pool` CLI manage pool priority, per-account enablement, routing
+strategies (`stay`, `first`, `spread`, `expiring-first`), proactive
+`switchThreshold` (`0..1`, default `0.98`), cooldown clearing, unparking, and
+on-demand `/usage` quota refreshes separately for Gemini and Claude (3P) groups:
+
+```sh
+bb provider-agy-pool status [--host <id>] [--json]
+bb provider-agy-pool account list [--host <id>] [--json]
+bb provider-agy-pool account enable <label>
+bb provider-agy-pool account disable <label>
+bb provider-agy-pool account priority <label> <value>
+bb provider-agy-pool account reorder <label1> <label2> ...
+bb provider-agy-pool account unpark <label>
+bb provider-agy-pool account clear-cooldown <label> [--group gemini|3p|all]
+bb provider-agy-pool refresh [label]
+bb provider-agy-pool config [get]
+bb provider-agy-pool config set <accountSelection|switchThreshold> <value>
+```
+
+Shared configuration, ordering, and enable/disable mutations are executed on the
+owner host (`READ_ONLY` on `pool-satellite` hosts); reading status and refreshing
+locally available accounts also work on satellites.
+
 #### Parallel installs: several agy binaries, one pool
 
 A pool can run more than one agy binary — separate installs in separate

@@ -15,6 +15,7 @@ import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, unlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installTeardown, trackedMkdtemp } from "./harness-teardown.mjs";
+import { mutatePoolState } from "./src/pool-state.ts";
 installTeardown();
 
 const root = trackedMkdtemp(join(tmpdir(), "agy-pool-"));
@@ -164,6 +165,7 @@ writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
   m3: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 0 },
   m5: { ...M5_PARKED },
 } }, null, 1));
+mutatePoolState(acpData, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
 // Seed catalog records before the bridge starts. m5's is deliberately
 // STALE (older than the 6h TTL): only the parkedReason guard keeps it out
 // of the probe queue, so dropping the guard makes models/parked-never-polled
@@ -210,6 +212,7 @@ const writeAcpLedger = (accounts) => {
   writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts }, null, 1));
   try { unlinkSync(join(acpData, "accounts-overlay.json")); } catch { /* absent */ }
   try { unlinkSync(join(acpData, "conversations-state.json")); } catch { /* absent */ }
+  mutatePoolState(acpData, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
 };
 
 // NOTE: never call acpBridge.onClose() — the embedded generic bridge's

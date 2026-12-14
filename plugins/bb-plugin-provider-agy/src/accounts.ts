@@ -19,10 +19,17 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  ACCOUNTS_OVERLAY_FILE, CONVERSATIONS_STATE_FILE, SHARED_STATE_FILE,
+  PoolStateError, isPoolSatellite, validAccountLabel, withAccountsLock, writePoolJson,
+} from "./pool-files.ts";
+import {
+  isVersionedLedger, loadVersionedLedger, projectCooldown, readSharedState, saveVersionedLedger,
+} from "./pool-state.ts";
+import type { CooldownWindowEvidence, RuntimeField } from "./pool-state.ts";
 
 export type QuotaGroup = "gemini" | "3p";
 
@@ -44,11 +51,30 @@ export function quotaGroupOf(
   return "gemini";
 }
 
+export interface UsageWindowObservation {
+  bucketId: string;
+  durationMs: number | null;
+  utilization: number | null;
+  resetAtMs: number | null;
+  exhausted: boolean;
+  observedAtMs: number;
+}
+
+export interface UsageGroupObservation {
+  state: "usable" | "exhausted" | "partial";
+  windows: UsageWindowObservation[];
+  exhaustedUntilMs: number | null;
+  confirmedBucketIds: string[];
+  hasIncompleteRows: boolean;
+}
+
 export interface AgyUsageQuotaSnapshot {
   /** 0 when all observed Gemini buckets have remaining_fraction > 0; otherwise reset epoch ms (> nowMs). */
   geminiResetAtMs: number;
   /** 0 when all observed 3P buckets have remaining_fraction > 0; otherwise reset epoch ms (> nowMs). */
   threePartyResetAtMs: number;
+  /** Full per-group window observations from `parseAgyUsageQuota()`. */
+  groups?: Partial<Record<QuotaGroup, UsageGroupObservation>>;
 }
 
 /**
@@ -62,9 +88,6 @@ export interface AgyUsageQuotaSnapshot {
  *                              its own writtenMs; applies while
  *                              writtenMs >= shared.lastUsedMs
  */
-const SHARED_STATE_FILE = "accounts-state.json";
-const CONVERSATIONS_STATE_FILE = "conversations-state.json";
-const ACCOUNTS_OVERLAY_FILE = "accounts-overlay.json";
 
 export interface AccountHome {
   label: string;
@@ -106,6 +129,12 @@ export interface AccountLedgerEntry {
    * account is locally unavailable, never silently rebound to default).
    */
   install?: string;
+  enabledEpoch?: number;
+  wholeAccountCooldownUntilMs?: number;
+  parkedUntilMs?: number;
+  quotaCooldownWindows?: Partial<Record<QuotaGroup, CooldownWindowEvidence>>;
+  adminEpochs?: Partial<Record<RuntimeField, number>>;
+  fieldRevs?: Partial<Record<RuntimeField, number>>;
 }
 
 export const DEFAULT_ACCOUNT_PRIORITY = 10;
@@ -131,6 +160,7 @@ export interface AccountsLedger {
    * merged load could not tell our own marks from shared ones.
    */
   dirtyLabels?: Set<string>;
+  dirtyRuntimeFields?: Map<string, Set<RuntimeField>>;
   /**
    * Conversation ids this instance pinned since load — never persisted.
    * saveLedger re-writes only these keys over the on-disk map, so a stale
@@ -184,18 +214,21 @@ export function accountsDir(dataDir: string): string {
   return join(dataDir, "accounts");
 }
 
-/** Accounts with a live token file, label = directory name. */
-export function listAccounts(dataDir: string): AccountHome[] {
+/** Labels backed by a credential file in this instance. */
+export function listAccountLabels(dataDir: string): string[] {
   const dir = accountsDir(dataDir);
-  let labels: string[];
   try {
-    labels = readdirSync(dir).filter((l) =>
-      existsSync(join(dir, l, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
+    return readdirSync(dir).filter((label) =>
+      validAccountLabel(label) && existsSync(join(dir, label, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
     );
   } catch {
     return [];
   }
-  return labels.map((label) => {
+}
+
+export function listAccounts(dataDir: string): AccountHome[] {
+  const dir = accountsDir(dataDir);
+  return listAccountLabels(dataDir).map((label) => {
     const home = join(dir, label);
     let proxy: string | null = null;
     try {
@@ -214,14 +247,6 @@ function readJsonFile<T>(path: string): T | null {
   } catch {
     return null;
   }
-}
-
-let atomicTmpSeq = 0;
-
-function writeJsonAtomic(path: string, value: unknown): void {
-  const tmp = `${path}.${process.pid}.${++atomicTmpSeq}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, "utf8");
-  renameSync(tmp, path);
 }
 
 /**
@@ -328,6 +353,11 @@ export function effectiveCooldownUntilMs(
   if (entry === undefined) {
     return 0;
   }
+  if ((entry.wholeAccountCooldownUntilMs !== undefined || entry.parkedUntilMs !== undefined ||
+      entry.fieldRevs !== undefined) && family) {
+    return Math.max(entry.wholeAccountCooldownUntilMs ?? 0, entry.parkedUntilMs ?? 0,
+      entry.quotaCooldowns?.[quotaGroupOf(family)] ?? 0);
+  }
   const raw = finiteNonNeg(entry.cooldownUntilMs);
   if (raw <= 0) {
     return 0;
@@ -355,12 +385,25 @@ export function effectiveCooldownUntilMs(
  *   arrives).
  */
 export function loadLedger(dataDir: string): AccountsLedger {
-  const shared =
-    readJsonFile<Partial<AccountsLedger>>(
-      join(dataDir, SHARED_STATE_FILE),
-    ) ?? {};
-  const sharedAccounts = shared.accounts ?? {};
-  const legacyConversations = shared.conversations ?? {};
+  return withAccountsLock(dataDir, (dir) => loadLedgerLocked(dir));
+}
+
+export function loadLedgerLocked(dir: string): AccountsLedger {
+  let shared: ReturnType<typeof readSharedState>;
+  try {
+    shared = readSharedState(dir);
+  } catch (error) {
+    // The legacy bridge can still open on a damaged file. Both the v2
+    // storage entry point and every writer reject it without replacing it.
+    if (!(error instanceof PoolStateError && error.code === "INVALID_STATE" && error.cause instanceof SyntaxError)) throw error;
+    shared = { accounts: {} };
+  }
+  return shared.schemaVersion === 2 ? loadVersionedLedger(dir, shared) : loadLegacyLedger(dir, shared);
+}
+
+function loadLegacyLedger(dataDir: string, shared: ReturnType<typeof readSharedState>): AccountsLedger {
+  const sharedAccounts = shared.accounts;
+  const legacyConversations = (shared.conversations ?? {}) as Record<string, string>;
 
   const localPath = join(dataDir, CONVERSATIONS_STATE_FILE);
   let local = readJsonFile<{ conversations?: Record<string, string> }>(
@@ -378,7 +421,7 @@ export function loadLedger(dataDir: string): AccountsLedger {
     // a legacy pin uncovered.
     const migrated = { ...legacyConversations, ...localConversations };
     try {
-      writeJsonAtomic(localPath, { conversations: migrated });
+      writePoolJson(localPath, { conversations: migrated });
       local = { conversations: migrated };
     } catch {
       // Read-only dir or a race on the temp name: the union below still
@@ -500,13 +543,20 @@ export function loadLedger(dataDir: string): AccountsLedger {
   };
 }
 
-/**
- * Persist order is local files first, shared last: a crash between them
- * leaves the old shared file beside newer local data, and the read union
- * loses nothing. The shared file gets only `accounts` — the conversations
- * field leaves it on first save.
- */
 export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
+  withAccountsLock(dataDir, (dir) => saveLedgerLocked(dir, ledger));
+}
+
+export function saveLedgerLocked(dir: string, ledger: AccountsLedger): void {
+  const shared = readSharedState(dir);
+  if (shared.schemaVersion === 2 || isVersionedLedger(ledger)) {
+    saveVersionedLedger(dir, ledger, shared);
+  } else {
+    saveLegacyLedger(dir, ledger, shared);
+  }
+}
+
+function saveLegacyLedger(dataDir: string, ledger: AccountsLedger, shared: ReturnType<typeof readSharedState>): void {
   // Merge-on-save for pins, by dirty keys only: parallel wrappers of this
   // instance race load-modify-save, so re-read the file and overwrite just
   // the keys this ledger pinned — a stale snapshot must not resurrect a
@@ -533,7 +583,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         setOwn(mergedConversations, key, label);
       }
     }
-    writeJsonAtomic(conversationsPath, {
+    writePoolJson(conversationsPath, {
       conversations: mergedConversations,
     });
   }
@@ -546,25 +596,11 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
   // once its overlay record applied on load. The check reads the shared
   // file on disk, not the merged view.
   const sharedPath = join(dataDir, SHARED_STATE_FILE);
-  const diskSharedAccounts =
-    readJsonFile<Partial<AccountsLedger>>(sharedPath)?.accounts ?? {};
-  // Object.hasOwn, not `in`: the map is a JSON.parse result, so labels
-  // like "constructor" or "toString" would otherwise pass as present via
-  // the prototype chain and never be seen as ghosts. An empty label,
-  // path separators or ".." can never be an account home — it is a ghost
-  // outright, and probing the filesystem for it would read dataDir or
-  // outside it. When the shared file itself is broken the map reads as
-  // zero accounts: labels that exist only there (a removed account still on
-  // cooldown) are then all judged ghosts and purged — the torn-write
-  // class of failure, bounded in ADR-0025 "Границы".
+  const diskSharedAccounts = shared.accounts;
+  let updatedOverlay: Record<string, OverlayEntry> | undefined;
   const isGhostLabel = (label: string): boolean =>
-    !Object.hasOwn(diskSharedAccounts, label) &&
-    (!label ||
-      label === "." ||
-      label === ".." ||
-      label.includes("/") ||
-      label.includes("\\") ||
-      !existsSync(join(accountsDir(dataDir), label)));
+    !validAccountLabel(label) ||
+    (!Object.hasOwn(diskSharedAccounts, label) && !existsSync(join(accountsDir(dataDir), label)));
 
   // Overlay is written only for labels this instance dirtied; a save done
   // purely for a conversation pin leaves the file (and its writtenMs)
@@ -626,6 +662,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         diskWrittenMs >= (diskShared?.lastUsedMs ?? 0)
           ? disk
           : undefined;
+      const diskEffective = diskEntry ?? diskShared;
       const loadStamp = ledger.overlayStamps?.get(label) ?? 0;
       const stringStamp = ledger.dirtyStringStamps?.get(label) ?? loadStamp;
       const cooldownStamp = ledger.dirtyCooldownStamps?.get(label) ?? loadStamp;
@@ -649,7 +686,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
           ? finiteNonNeg(diskEntry.cooldownUntilMs)
           : Math.max(
               finiteNonNeg(entry.cooldownUntilMs),
-              finiteNonNeg(diskEntry?.cooldownUntilMs),
+              finiteNonNeg(diskEffective?.cooldownUntilMs),
             );
       const quotaCooldowns = weReconciled
         ? capQuotaCooldowns(entry.quotaCooldowns, cooldownUntilMs)
@@ -662,8 +699,8 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
                   finiteNonNeg(entry.cooldownUntilMs),
                 ),
                 capQuotaCooldowns(
-                  diskEntry?.quotaCooldowns,
-                  finiteNonNeg(diskEntry?.cooldownUntilMs),
+                  diskEffective?.quotaCooldowns,
+                  finiteNonNeg(diskEffective?.cooldownUntilMs),
                 ),
               ),
               cooldownUntilMs,
@@ -678,11 +715,11 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
       }
       const ineligibleAtMs = Math.max(
         finiteNonNeg(entry.ineligibleAtMs),
-        finiteNonNeg(diskEntry?.ineligibleAtMs),
+        finiteNonNeg(diskEffective?.ineligibleAtMs),
       );
       const cooldownUpdatedAtMs = Math.max(
         finiteNonNeg(entry.cooldownUpdatedAtMs),
-        finiteNonNeg(diskEntry?.cooldownUpdatedAtMs),
+        finiteNonNeg(diskEffective?.cooldownUpdatedAtMs),
       );
       const writtenMs = Math.max(now, finiteNonNeg(diskEntry?.writtenMs));
       const cooldownReconciledAtMs =
@@ -697,7 +734,7 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         cooldownUntilMs,
         lastUsedMs: Math.max(
           finiteNonNeg(entry.lastUsedMs),
-          finiteNonNeg(diskEntry?.lastUsedMs),
+          finiteNonNeg(diskEffective?.lastUsedMs),
         ),
         lastError: freshSide.lastError ?? null,
         ...(quotaCooldowns !== undefined ? { quotaCooldowns } : {}),
@@ -729,100 +766,34 @@ export function saveLedger(dataDir: string, ledger: AccountsLedger): void {
         delete merged[label];
       }
     }
-    writeJsonAtomic(overlayPath, { accounts: merged });
+    updatedOverlay = merged;
+    if (isPoolSatellite(dataDir)) {
+      writePoolJson(overlayPath, { accounts: merged });
+      return;
+    }
   }
+  if (isPoolSatellite(dataDir)) return;
 
-  // §3 п.1 (provider-agy-installs): labels present on disk but absent from
-  // this ledger's snapshot — an account added concurrently between
-  // loadLedger and saveLedger — ride through verbatim: a stale memory
-  // snapshot must not drop the record together with its install binding.
-  const diskOnlyLabels = Object.entries(diskSharedAccounts).filter(
-    ([label]) => !Object.hasOwn(ledger.accounts, label),
-  );
-  writeJsonAtomic(sharedPath, {
-    accounts: Object.fromEntries([
-      ...diskOnlyLabels,
-      ...Object.entries(ledger.accounts)
-        .filter(([label]) => !isGhostLabel(label))
-        .map(([label, entry]) => {
-          const hasDisk = Object.hasOwn(diskSharedAccounts, label);
-          const diskShared = hasDisk ? diskSharedAccounts[label] : undefined;
-          const isDirty = ledger.dirtyLabels?.has(label) ?? false;
-          // Non-dirty labels where disk already has a strictly fresher
-          // lastUsedMs (written by a sibling wrapper or operator after our
-          // loadLedger) preserve the fresher on-disk record instead of
-          // regressing shared state from our stale snapshot.
-          if (
-            !isDirty &&
-            diskShared !== undefined &&
-            finiteNonNeg(diskShared.lastUsedMs) > finiteNonNeg(entry.lastUsedMs)
-          ) {
-            const diskCd = finiteNonNeg(diskShared.cooldownUntilMs);
-            const diskQc = capQuotaCooldowns(diskShared.quotaCooldowns, diskCd);
-            const { quotaCooldowns: _dqc, ...diskRest } = diskShared;
-            return [
-              label,
-              {
-                ...diskRest,
-                cooldownUntilMs: diskCd,
-                lastUsedMs: finiteNonNeg(diskShared.lastUsedMs),
-                lastError:
-                  typeof diskShared.lastError === "string"
-                    ? diskShared.lastError
-                    : null,
-                ...(diskQc !== undefined ? { quotaCooldowns: diskQc } : {}),
-              },
-            ];
-          }
-          const diskPriority = hasDisk
-            ? diskSharedAccounts[label]?.priority
-            : undefined;
-          const diskInstall = hasDisk
-            ? diskSharedAccounts[label]?.install
-            : undefined;
-          const priority = hasDisk ? diskPriority : entry.priority;
-          const install = hasDisk ? diskInstall : entry.install;
-          if (hasDisk) {
-            if (diskPriority !== undefined) {
-              entry.priority = diskPriority;
-            } else {
-              delete entry.priority;
-            }
-            if (diskInstall !== undefined) {
-              entry.install = diskInstall;
-            } else {
-              delete entry.install;
-            }
-          }
-          const {
-            priority: _stalePriority,
-            install: _staleInstall,
-            quotaCooldowns: rawQuotaCooldowns,
-            ...rest
-          } = entry;
-          const cleanCooldownUntilMs = finiteNonNeg(entry.cooldownUntilMs);
-          const cleanQuotaCooldowns = capQuotaCooldowns(
-            rawQuotaCooldowns,
-            cleanCooldownUntilMs,
-          );
-          return [
-            label,
-            {
-              ...rest,
-              cooldownUntilMs: cleanCooldownUntilMs,
-              lastUsedMs: finiteNonNeg(entry.lastUsedMs),
-              lastError:
-                typeof entry.lastError === "string" ? entry.lastError : null,
-              ...(cleanQuotaCooldowns !== undefined
-                ? { quotaCooldowns: cleanQuotaCooldowns }
-                : {}),
-              ...(priority !== undefined ? { priority } : {}),
-              ...(install !== undefined ? { install } : {}),
-            },
-          ];
-        }),
-    ]),
-  });
+  // Persist only dirty marks and keep shared-owned fields from the latest disk row.
+  const accounts = Object.assign(Object.create(null), diskSharedAccounts) as Record<string, AccountLedgerEntry>;
+  for (const [label, mark] of Object.entries(updatedOverlay ?? {})) {
+    if (Object.hasOwn(accounts, label) && !ledger.dirtyLabels?.has(label)) continue;
+    const { writtenMs: _written, cooldownReconciledAtMs: _reconciled, ...runtime } = mark;
+    const entry = accounts[label];
+    accounts[label] = { ...entry, ...runtime };
+    if (mark.quotaCooldowns === undefined) delete accounts[label].quotaCooldowns;
+    if (mark.cooldownUpdatedAtMs === undefined) delete accounts[label].cooldownUpdatedAtMs;
+    if (mark.parkedReason === undefined) delete accounts[label].parkedReason;
+    if (entry === undefined && ledger.accounts[label].priority !== undefined) {
+      accounts[label].priority = ledger.accounts[label].priority;
+    }
+    if (Object.hasOwn(ledger.accounts, label)) {
+      ledger.accounts[label] = { ...accounts[label] };
+    }
+  }
+  const { conversations: _legacyPins, ...topLevel } = shared;
+  writePoolJson(sharedPath, { ...topLevel, accounts });
+  if (updatedOverlay) writePoolJson(join(dataDir, ACCOUNTS_OVERLAY_FILE), { accounts: updatedOverlay });
 }
 
 function ledgerEntry(
@@ -863,6 +834,182 @@ function stampStrings(
   (ledger.dirtyStringStamps ??= new Map()).set(label, nowMs);
 }
 
+function touchRuntime(ledger: AccountsLedger, label: string, field: RuntimeField): void {
+  const patches = ledger.dirtyRuntimeFields ??= new Map();
+  let patch = patches.get(label);
+  if (!patch) patches.set(label, patch = new Set());
+  patch.add(field);
+  markDirty(ledger, label);
+}
+
+const REFUSAL_HEADER_RE = new RegExp(
+  `^(?:(?:ACP|RPC|session\\/prompt)\\s*(?:error|failed)?[:\\s-]*)?(?:429[:\\s-]*)?⚠?\\uFE0F?\\s*` +
+    `(?:(\\d+)-(minute|hour|day|week)|(hourly|daily|weekly|monthly))?\\s*` +
+    `(?:(individual|third-party)\\s+)?` +
+    `(?:quota reached|quota exceeded|quota exhausted|usage limit reached|usage limit exceeded|rate limit reached|rate limit exceeded|limit reached)\\b`,
+  "iu",
+);
+
+function parseRefusalWindowMatch(match: RegExpExecArray): number | null {
+  if (match[1] !== undefined && match[2] !== undefined) {
+    const n = Number(match[1]);
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    const unit = match[2].toLowerCase();
+    const mult =
+      unit === "minute"
+        ? 60_000
+        : unit === "hour"
+          ? 3_600_000
+          : unit === "day"
+            ? 86_400_000
+            : 604_800_000;
+    const ms = n * mult;
+    return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+  }
+  if (match[3] !== undefined) {
+    const word = match[3].toLowerCase();
+    if (word === "hourly") return 3_600_000;
+    if (word === "daily") return 86_400_000;
+    if (word === "weekly") return 604_800_000;
+  }
+  return null;
+}
+
+export function extractRefusalWindowDurationMs(message: string): number | null {
+  const durations = new Set<number | null>();
+  for (const rawLine of message.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const match = REFUSAL_HEADER_RE.exec(line);
+    if (match === null) continue;
+    durations.add(parseRefusalWindowMatch(match));
+  }
+  if (durations.size !== 1) return null;
+  return durations.values().next().value ?? null;
+}
+
+function extractLegacyScopeFromError(message: string): QuotaGroup | null {
+  const scopes = new Set<QuotaGroup>();
+  for (const rawLine of message.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const match = REFUSAL_HEADER_RE.exec(line);
+    if (match === null || match[4] === undefined) continue;
+    const scope = match[4].toLowerCase();
+    if (scope === "third-party") scopes.add("3p");
+    else if (scope === "individual") scopes.add("gemini");
+  }
+  if (scopes.size !== 1) return null;
+  return scopes.values().next().value ?? null;
+}
+
+function mergeWindowSelectors(
+  a: CooldownWindowEvidence["required"],
+  b: CooldownWindowEvidence["required"],
+): CooldownWindowEvidence["required"] {
+  const seen = new Set<string>();
+  const out: CooldownWindowEvidence["required"] = [];
+  for (const sel of [...a, ...b]) {
+    const key = "bucketId" in sel ? `b:${sel.bucketId}` : `d:${sel.durationMs}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...sel });
+  }
+  return out;
+}
+
+function mergeHeldWindows(
+  existing: CooldownWindowEvidence["held"],
+  extra: CooldownWindowEvidence["held"],
+  nowMs: number,
+): CooldownWindowEvidence["held"] {
+  const map = new Map<string, number>();
+  for (const item of [...existing, ...extra]) {
+    if (item.untilMs <= nowMs) continue;
+    map.set(item.bucketId, Math.max(map.get(item.bucketId) ?? 0, item.untilMs));
+  }
+  return [...map.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([bucketId, untilMs]) => ({ bucketId, untilMs }));
+}
+
+function buildRefusalWindowEvidence(
+  message: string,
+  prev: CooldownWindowEvidence | undefined,
+  prevActive: boolean,
+  nowMs: number,
+): CooldownWindowEvidence {
+  const durMs = extractRefusalWindowDurationMs(message);
+  const next: CooldownWindowEvidence =
+    durMs !== null
+      ? { source: "typed", required: [{ durationMs: durMs }], held: [] }
+      : {
+          source: "unknown",
+          required: [{ durationMs: 18_000_000 }, { durationMs: 604_800_000 }],
+          held: [],
+        };
+  if (!prevActive || prev === undefined) {
+    return next;
+  }
+  return {
+    source: prev.source === "unknown" || next.source === "unknown" ? "unknown" : next.source,
+    required: mergeWindowSelectors(prev.required, next.required),
+    held: mergeHeldWindows(prev.held, [], nowMs),
+  };
+}
+
+function markVersionedCooldown(
+  ledger: AccountsLedger, label: string, field: RuntimeField, untilMs: number, message: string,
+): void {
+  const nowMs = Date.now();
+  const entry = ledgerEntry(ledger, label);
+  const until = Math.trunc(finiteNonNeg(untilMs));
+  if (field === "parked") entry.parkedUntilMs = Math.max(entry.parkedUntilMs ?? 0, until);
+  else if (field === "whole") entry.wholeAccountCooldownUntilMs = Math.max(entry.wholeAccountCooldownUntilMs ?? 0, until);
+  else {
+    const prevUntil = entry.quotaCooldowns?.[field] ?? 0;
+    (entry.quotaCooldowns ??= {})[field] = Math.max(prevUntil, until);
+    (entry.quotaCooldownWindows ??= {})[field] = buildRefusalWindowEvidence(
+      message,
+      entry.quotaCooldownWindows[field],
+      prevUntil > nowMs,
+      nowMs,
+    );
+  }
+  entry.lastError = message;
+  entry.cooldownUpdatedAtMs = nowMs;
+  projectCooldown(entry);
+  touchRuntime(ledger, label, field);
+}
+
+function setVersionedQuotaCooldowns(
+  ledger: AccountsLedger, label: string, entry: AccountLedgerEntry,
+  updates: Partial<Record<QuotaGroup, number>>, nowMs: number,
+): boolean {
+  let changed = false;
+  let decreased = false;
+  for (const group of ["gemini", "3p"] as const) {
+    const until = updates[group];
+    if (until === undefined || until === (entry.quotaCooldowns?.[group] ?? 0)) continue;
+    changed = true;
+    decreased ||= until < (entry.quotaCooldowns?.[group] ?? 0);
+    if (until > 0) (entry.quotaCooldowns ??= {})[group] = until;
+    else if (entry.quotaCooldowns) delete entry.quotaCooldowns[group];
+    if (entry.quotaCooldownWindows) delete entry.quotaCooldownWindows[group];
+    touchRuntime(ledger, label, group);
+  }
+  if (!changed) return false;
+  projectCooldown(entry);
+  if (decreased) entry.lastUsedMs = Math.max(entry.lastUsedMs, nowMs);
+  if (entry.cooldownUntilMs === 0) {
+    entry.lastError = null;
+    delete entry.cooldownUpdatedAtMs;
+  } else {
+    entry.cooldownUpdatedAtMs = nowMs;
+  }
+  return true;
+}
+
 export function markAccountUse(
   ledger: AccountsLedger,
   label: string,
@@ -877,6 +1024,10 @@ export function markAccountCooldown(
   untilMs: number,
   message: string,
 ): void {
+  if (isVersionedLedger(ledger)) {
+    markVersionedCooldown(ledger, label, untilMs === TOS_DISABLED_COOLDOWN_UNTIL_MS ? "parked" : "whole", untilMs, message);
+    return;
+  }
   const now = Date.now();
   const entry = ledgerEntry(ledger, label);
   const prevCooldown = finiteNonNeg(entry.cooldownUntilMs);
@@ -923,6 +1074,10 @@ export function markAccountQuotaCooldown(
 ): void {
   if (family === undefined || family === null || family.length === 0) {
     markAccountCooldown(ledger, label, untilMs, message);
+    return;
+  }
+  if (isVersionedLedger(ledger)) {
+    markVersionedCooldown(ledger, label, quotaGroupOf(family), untilMs, message);
     return;
   }
   const now = Date.now();
@@ -988,6 +1143,102 @@ export function isQuotaCooldownOnly(
   return true;
 }
 
+function evaluateGroupReconciliation(args: {
+  currentUntil: number;
+  prevEvidence: CooldownWindowEvidence | undefined;
+  obs: UsageGroupObservation;
+  knownWindows: readonly UsageWindowObservation[] | undefined;
+  jitterMs: number;
+  nowMs: number;
+  fallbackCooldownMs: number;
+}): { nextUntil: number; nextEvidence: CooldownWindowEvidence | undefined } {
+  const { currentUntil, prevEvidence, obs, knownWindows, jitterMs, nowMs, fallbackCooldownMs } = args;
+  const source = prevEvidence?.source ?? "legacy";
+  const required = prevEvidence?.required ?? [];
+  const activeHeld = (prevEvidence?.held ?? []).filter((h) => h.untilMs > nowMs);
+  const activeKnown = (knownWindows ?? []).filter(
+    (w) =>
+      w.exhausted &&
+      (w.resetAtMs !== null ? w.resetAtMs > nowMs : w.observedAtMs + fallbackCooldownMs > nowMs),
+  );
+  const isPureLegacy =
+    source === "legacy" &&
+    required.length === 0 &&
+    activeHeld.length === 0 &&
+    activeKnown.length === 0;
+  const hasUnconfirmedExhausted = obs.windows.some((w) => w.exhausted && w.resetAtMs === null);
+
+  let covered = false;
+  if (!obs.hasIncompleteRows && !hasUnconfirmedExhausted) {
+    if (isPureLegacy) {
+      covered = obs.state === "usable";
+    } else if (obs.windows.length > 0) {
+      const confirmed = new Set(obs.confirmedBucketIds);
+      const requiredOk = required.every((sel) =>
+        "bucketId" in sel
+          ? confirmed.has(sel.bucketId)
+          : obs.windows.some((w) => w.durationMs === sel.durationMs && confirmed.has(w.bucketId)),
+      );
+      const heldOk = activeHeld.every((h) => confirmed.has(h.bucketId));
+      const knownOk = activeKnown.every((w) => confirmed.has(w.bucketId));
+      covered = requiredOk && heldOk && knownOk;
+    }
+  }
+
+  if (covered) {
+    const exhaustedWins = obs.windows.filter(
+      (w) => w.exhausted && w.resetAtMs !== null && w.resetAtMs > nowMs,
+    );
+    if (exhaustedWins.length === 0) {
+      return { nextUntil: 0, nextEvidence: undefined };
+    }
+    const held = exhaustedWins
+      .map((w) => ({
+        bucketId: w.bucketId,
+        untilMs: Math.trunc((w.resetAtMs as number) + jitterMs),
+      }))
+      .sort((a, b) => (a.bucketId < b.bucketId ? -1 : a.bucketId > b.bucketId ? 1 : 0));
+    const nextUntil = Math.max(...held.map((h) => h.untilMs));
+    return {
+      nextUntil,
+      nextEvidence: { source: "usage", required: [], held },
+    };
+  }
+
+  const obsUntil =
+    obs.exhaustedUntilMs !== null ? Math.trunc(obs.exhaustedUntilMs + jitterMs) : 0;
+  const nextUntil = Math.max(currentUntil, obsUntil);
+  const knownHeld = activeKnown.map((w) => ({
+    bucketId: w.bucketId,
+    untilMs: Math.trunc(w.resetAtMs ?? w.observedAtMs + fallbackCooldownMs),
+  }));
+  const obsHeld = obs.windows
+    .filter((w) => w.exhausted)
+    .map((w) => ({
+      bucketId: w.bucketId,
+      untilMs: Math.trunc((w.resetAtMs ?? nowMs + fallbackCooldownMs) + jitterMs),
+    }));
+  const held = mergeHeldWindows(activeHeld, [...knownHeld, ...obsHeld], nowMs);
+  const nextEvidence: CooldownWindowEvidence | undefined =
+    prevEvidence !== undefined
+      ? {
+          source: prevEvidence.source,
+          required: prevEvidence.required.map((r) => ({ ...r })),
+          held,
+        }
+      : held.length > 0
+        ? { source: "legacy", required: [], held }
+        : undefined;
+  return { nextUntil, nextEvidence };
+}
+
+function sameEvidence(
+  a: CooldownWindowEvidence | undefined,
+  b: CooldownWindowEvidence | undefined,
+): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
 /**
  * Authoritatively reconcile an account's quota cooldowns against a live
  * `agy -p /usage` snapshot (e.g. after subscription upgrade/renewal or early
@@ -999,6 +1250,8 @@ export function reconcileAccountQuotaCooldown(
   snapshot: AgyUsageQuotaSnapshot,
   jitterMs = 0,
   nowMs = Date.now(),
+  knownWindowsByGroup?: Partial<Record<QuotaGroup, UsageWindowObservation[]>>,
+  fallbackCooldownMs = 30 * 60_000,
 ): boolean {
   const entry = Object.hasOwn(ledger.accounts, label)
     ? ledger.accounts[label]
@@ -1007,12 +1260,183 @@ export function reconcileAccountQuotaCooldown(
     return false;
   }
   const target = ledgerEntry(ledger, label);
+
+  if (snapshot.groups !== undefined) {
+    if (isVersionedLedger(ledger)) {
+      let changed = false;
+      let decreased = false;
+      for (const group of ["gemini", "3p"] as const) {
+        const obs = snapshot.groups[group];
+        if (obs === undefined) continue;
+        const currentUntil = target.quotaCooldowns?.[group] ?? 0;
+        const prevEvidence = target.quotaCooldownWindows?.[group];
+        if (currentUntil <= nowMs) {
+          if (currentUntil > 0 && obs.state === "usable") {
+            if (target.quotaCooldowns) delete target.quotaCooldowns[group];
+            if (target.quotaCooldownWindows) delete target.quotaCooldownWindows[group];
+            changed = true;
+            touchRuntime(ledger, label, group);
+          }
+          continue;
+        }
+        const { nextUntil, nextEvidence } = evaluateGroupReconciliation({
+          currentUntil,
+          prevEvidence,
+          obs,
+          knownWindows: knownWindowsByGroup?.[group],
+          jitterMs,
+          nowMs,
+          fallbackCooldownMs,
+        });
+        const finalUntil = nextUntil > nowMs ? nextUntil : 0;
+        if (finalUntil === currentUntil && sameEvidence(prevEvidence, nextEvidence)) {
+          continue;
+        }
+        changed = true;
+        if (finalUntil < currentUntil) decreased = true;
+        if (finalUntil > 0) {
+          (target.quotaCooldowns ??= {})[group] = finalUntil;
+          if (nextEvidence !== undefined) {
+            (target.quotaCooldownWindows ??= {})[group] = nextEvidence;
+          } else if (target.quotaCooldownWindows) {
+            delete target.quotaCooldownWindows[group];
+          }
+        } else {
+          if (target.quotaCooldowns) delete target.quotaCooldowns[group];
+          if (target.quotaCooldownWindows) delete target.quotaCooldownWindows[group];
+        }
+        touchRuntime(ledger, label, group);
+      }
+      if (!changed) return false;
+      projectCooldown(target);
+      if (decreased) target.lastUsedMs = Math.max(target.lastUsedMs, nowMs);
+      if (target.cooldownUntilMs === 0) {
+        target.lastError = null;
+        delete target.cooldownUpdatedAtMs;
+      } else {
+        target.cooldownUpdatedAtMs = nowMs;
+      }
+      return true;
+    }
+
+    const prevCooldown = finiteNonNeg(target.cooldownUntilMs);
+    if (prevCooldown <= nowMs) {
+      return false;
+    }
+    const prevQc = capQuotaCooldowns(target.quotaCooldowns, prevCooldown);
+    if (prevQc === undefined) {
+      const scope = extractLegacyScopeFromError(target.lastError ?? "");
+      const targetGroups: readonly QuotaGroup[] = scope !== null ? [scope] : ["gemini", "3p"];
+      let allCovered = true;
+      let anyObserved = false;
+      let maxNext = 0;
+      for (const group of targetGroups) {
+        const obs = snapshot.groups[group];
+        if (obs === undefined) {
+          if (scope !== null) allCovered = false;
+          continue;
+        }
+        anyObserved = true;
+        const res = evaluateGroupReconciliation({
+          currentUntil: prevCooldown,
+          prevEvidence: undefined,
+          obs,
+          knownWindows: knownWindowsByGroup?.[group],
+          jitterMs,
+          nowMs,
+          fallbackCooldownMs,
+        });
+        if (res.nextUntil > nowMs) {
+          allCovered = false;
+          maxNext = Math.max(maxNext, res.nextUntil);
+        }
+      }
+      if (!anyObserved) return false;
+      const nextCooldown = allCovered ? 0 : Math.max(prevCooldown, maxNext);
+      if (nextCooldown === prevCooldown) return false;
+      const decreased = nextCooldown < prevCooldown;
+      target.cooldownUntilMs = nextCooldown;
+      if (nextCooldown === 0) {
+        target.lastError = null;
+        delete target.cooldownUpdatedAtMs;
+      } else if (nextCooldown > prevCooldown) {
+        target.cooldownUpdatedAtMs = nowMs;
+      }
+      if (decreased) {
+        target.lastUsedMs = Math.max(finiteNonNeg(target.lastUsedMs), nowMs);
+      }
+      (ledger.reconciledCooldownLabels ??= new Set()).add(label);
+      (ledger.dirtyCooldownStamps ??= new Map()).set(label, nowMs);
+      stampStrings(ledger, label, nowMs);
+      markDirty(ledger, label);
+      return true;
+    }
+
+    const wholeFloor = prevCooldown > maxQuotaGroupCooldown(prevQc) ? prevCooldown : 0;
+    const nextMap: Partial<Record<QuotaGroup, number>> = {};
+    let changed = false;
+    let decreased = false;
+    for (const group of ["gemini", "3p"] as const) {
+      const cur = prevQc[group] ?? 0;
+      if (cur <= nowMs) {
+        continue;
+      }
+      const obs = snapshot.groups[group];
+      if (obs === undefined) {
+        nextMap[group] = cur;
+        continue;
+      }
+      const res = evaluateGroupReconciliation({
+        currentUntil: cur,
+        prevEvidence: undefined,
+        obs,
+        knownWindows: knownWindowsByGroup?.[group],
+        jitterMs,
+        nowMs,
+        fallbackCooldownMs,
+      });
+      const finalUntil = res.nextUntil > nowMs ? res.nextUntil : 0;
+      if (finalUntil !== cur) changed = true;
+      if (finalUntil < cur) decreased = true;
+      if (finalUntil > 0) nextMap[group] = finalUntil;
+    }
+    if (!changed) return false;
+    const nextQc = normalizeQuotaCooldowns(nextMap);
+    const nextCooldown = Math.max(wholeFloor, maxQuotaGroupCooldown(nextQc));
+    target.cooldownUntilMs = nextCooldown;
+    if (nextQc !== undefined) {
+      target.quotaCooldowns = nextQc;
+    } else {
+      delete target.quotaCooldowns;
+    }
+    if (nextCooldown === 0) {
+      target.lastError = null;
+      delete target.cooldownUpdatedAtMs;
+    } else if (nextCooldown > prevCooldown) {
+      target.cooldownUpdatedAtMs = nowMs;
+    }
+    if (decreased) {
+      target.lastUsedMs = Math.max(finiteNonNeg(target.lastUsedMs), nowMs);
+    }
+    (ledger.reconciledCooldownLabels ??= new Set()).add(label);
+    (ledger.dirtyCooldownStamps ??= new Map()).set(label, nowMs);
+    stampStrings(ledger, label, nowMs);
+    markDirty(ledger, label);
+    return true;
+  }
+
   const geminiUntil =
     snapshot.geminiResetAtMs > 0 ? snapshot.geminiResetAtMs + jitterMs : 0;
   const threePartyUntil =
     snapshot.threePartyResetAtMs > 0
       ? snapshot.threePartyResetAtMs + jitterMs
       : 0;
+  if (isVersionedLedger(ledger)) {
+    return setVersionedQuotaCooldowns(ledger, label, target, {
+      gemini: geminiUntil > nowMs ? Math.trunc(geminiUntil) : 0,
+      "3p": threePartyUntil > nowMs ? Math.trunc(threePartyUntil) : 0,
+    }, nowMs);
+  }
   const nextQc = normalizeQuotaCooldowns({
     gemini: geminiUntil > nowMs ? geminiUntil : 0,
     "3p": threePartyUntil > nowMs ? threePartyUntil : 0,
@@ -1073,6 +1497,10 @@ export function clearAccountGroupQuotaCooldown(
     return false;
   }
   const target = ledgerEntry(ledger, label);
+  if (isVersionedLedger(ledger)) {
+    return setVersionedQuotaCooldowns(ledger, label, target,
+      family ? { [quotaGroupOf(family)]: 0 } : { gemini: 0, "3p": 0 }, nowMs);
+  }
   const prevCooldown = finiteNonNeg(target.cooldownUntilMs);
   const qc = capQuotaCooldowns(target.quotaCooldowns, prevCooldown);
   if (
@@ -1132,6 +1560,7 @@ export function markAccountIneligible(
   }
   if (options.parkedReason !== undefined) {
     entry.parkedReason = options.parkedReason;
+    if (isVersionedLedger(ledger)) touchRuntime(ledger, label, "parked");
   }
   if (options.parkedReason !== undefined || options.lastError !== undefined) {
     stampStrings(ledger, label, now);
@@ -1466,12 +1895,61 @@ export function isAgentValidationMessage(text: string): boolean {
  * with the marker and stays a single short line. Prose that merely mentions
  * the words must reach the user.
  */
-// "Third-party quota reached. Please switch to Gemini models or upgrade…" is
-// the same refusal for the Claude/GPT bucket (quota group "3p"); missing it
-// left a Claude thread answering the refusal forever on an exhausted account
-// instead of rotating to a sibling whose 3P quota is untouched.
-const AGENT_QUOTA_MESSAGE_PATTERN =
-  /^⚠\uFE0F?\s*(?:Individual|Third-party) quota reached\b[^\n]{0,300}$/iu;
+// agy words this refusal several ways and keeps adding new ones:
+// "⚠ Individual quota reached…" (Gemini), "⚠ Third-party quota reached…"
+// (Claude/GPT, quota group "3p") and, since agy 1.5.30, "⚠ 5-hour
+// third-party usage limit reached. Switch to Gemini models or wait for your
+// limit to reset. Resets in 4h15m11s." Each wording the wrapper missed left a
+// thread answering the refusal on an exhausted account instead of rotating to
+// a sibling. Every head so far reads [window] [scope] <kind>, so the
+// full-message pattern and the streaming-prefix pattern below are both
+// generated from that grammar. "#" in a head stands for a number ("5-hour").
+export const AGENT_QUOTA_HEAD_WINDOWS: readonly string[] = [
+  "",
+  "#-minute ",
+  "#-hour ",
+  "#-day ",
+  "#-week ",
+  "hourly ",
+  "daily ",
+  "weekly ",
+  "monthly ",
+];
+const AGENT_QUOTA_HEAD_SCOPES: readonly string[] = ["", "individual ", "third-party "];
+export const AGENT_QUOTA_HEAD_KINDS: readonly string[] = [
+  "quota reached",
+  "quota exceeded",
+  "quota exhausted",
+  "usage limit reached",
+  "usage limit exceeded",
+  "rate limit reached",
+  "rate limit exceeded",
+  "limit reached",
+];
+export const AGENT_QUOTA_HEADS: readonly string[] = AGENT_QUOTA_HEAD_WINDOWS.flatMap(
+  (window) =>
+    AGENT_QUOTA_HEAD_SCOPES.flatMap((scope) =>
+      AGENT_QUOTA_HEAD_KINDS.map((kind) => `${window}${scope}${kind}`),
+    ),
+);
+
+/** One head character as regex source: "#" is a number, " " any whitespace run. */
+function quotaHeadToken(ch: string): string {
+  if (ch === "#") {
+    return "\\d+";
+  }
+  if (ch === " ") {
+    return "\\s+";
+  }
+  return ch;
+}
+
+const AGENT_QUOTA_MESSAGE_PATTERN = new RegExp(
+  `^⚠\\uFE0F?\\s*(?:${AGENT_QUOTA_HEADS.map((head) =>
+    [...head].map(quotaHeadToken).join(""),
+  ).join("|")})\\b[^\\n]{0,300}$`,
+  "iu",
+);
 
 export function isAgentQuotaMessage(text: string): boolean {
   return AGENT_QUOTA_MESSAGE_PATTERN.test(text.trim());
@@ -1495,8 +1973,40 @@ export function isAgentInterruptedMessage(text: string): boolean {
  * Matched strictly character-by-character to hold candidate chunks before
  * they leak to the client stream.
  */
-export const AGENT_QUOTA_PREFIX_PATTERN =
-  /^\s*⚠\uFE0F?\s*(?:i(?:n(?:d(?:i(?:v(?:i(?:d(?:u(?:a(?:l(?:\s+(?:q(?:u(?:o(?:t(?:a(?:\s+(?:r(?:e(?:a(?:c(?:h(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|t(?:h(?:i(?:r(?:d(?:-(?:p(?:a(?:r(?:t(?:y(?:\s+(?:q(?:u(?:o(?:t(?:a(?:\s+(?:r(?:e(?:a(?:c(?:h(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
+type QuotaHeadTrie = Map<string, QuotaHeadTrie>;
+
+/**
+ * Regex source matching every prefix of every quota head, character by
+ * character like the validation and interrupted prefixes below: each
+ * continuation is optional, so a chunk is held only while it can still turn
+ * into a head ("⚠ Third-par", "⚠ 5-hour third-pa"), and "⚠ Note:" or
+ * "⚠ Third party" diverge at once.
+ */
+function quotaHeadPrefixSource(heads: readonly string[]): string {
+  const root: QuotaHeadTrie = new Map();
+  for (const head of heads) {
+    let node = root;
+    for (const ch of head.toLowerCase()) {
+      const token = quotaHeadToken(ch);
+      let next = node.get(token);
+      if (next === undefined) {
+        next = new Map();
+        node.set(token, next);
+      }
+      node = next;
+    }
+  }
+  const emit = (node: QuotaHeadTrie): string =>
+    node.size === 0
+      ? ""
+      : `(?:${[...node].map(([token, child]) => token + emit(child)).join("|")})?`;
+  return emit(root);
+}
+
+export const AGENT_QUOTA_PREFIX_PATTERN = new RegExp(
+  `^\\s*⚠\\uFE0F?\\s*${quotaHeadPrefixSource(AGENT_QUOTA_HEADS)}$`,
+  "iu",
+);
 
 export const AGENT_VALIDATION_PREFIX_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:v(?:e(?:r(?:i(?:f(?:i(?:c(?:a(?:t(?:i(?:o(?:n(?:\s+(?:r(?:e(?:q(?:u(?:i(?:r(?:e(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/iu;
@@ -1651,7 +2161,7 @@ function writeAccountModels(
   const accounts = { ...(readJsonFile<{ accounts?: AccountModelCatalog }>(path)?.accounts ?? {}) };
   mutate(accounts);
   try {
-    writeJsonAtomic(path, { accounts });
+    writePoolJson(path, { accounts });
   } catch {
     // Instance-local file: a write failure must never take the bridge down.
   }

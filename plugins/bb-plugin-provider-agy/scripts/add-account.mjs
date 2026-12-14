@@ -18,19 +18,19 @@
  * Usage: node scripts/add-account.mjs --label <label> [--install <name>]
  *        [--bin <path>] [--data-dir <dir>]
  */
-import { accessSync, constants, existsSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
-  accountsStatePath,
   checkpoint,
   defaultInstallBin,
   isSatellite,
   readAccountsState,
   readInstallsRegistry,
   resolveInstallArg,
-  writeJsonAtomic,
+  updateAccountInstall,
+  withAccountsLock,
 } from "./install-lib.mjs";
 
 const args = process.argv.slice(2);
@@ -79,7 +79,6 @@ if (registry.state === "broken") {
 // Step 1 (§4.1): label must be free, and --install must name a registry
 // entry — before anything is written.
 const accountDir = join(dataDir, "accounts", label);
-const statePath = accountsStatePath(dataDir);
 const stateBefore = readAccountsState(dataDir);
 if (existsSync(accountDir) || Object.hasOwn(stateBefore.accounts, label)) {
   fail(`label ${label} is already taken (accounts/${label} or an accounts-state.json entry exists)`);
@@ -137,8 +136,11 @@ const installEnv =
 // sees token files under accounts/, so the account stays invisible to the
 // pool until the final rename.
 const stagingDir = join(dataDir, `.add-account-${label}`);
-if (existsSync(stagingDir)) {
-  rmSync(stagingDir, { recursive: true, force: true });
+try {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  mkdirSync(stagingDir, { mode: 0o700 });
+} catch (error) {
+  fail(`could not reserve the staging directory: ${error.message}`);
 }
 
 const cleanup = () => {
@@ -186,26 +188,15 @@ if (!existsSync(tokenPath)) {
 checkpoint("staged");
 
 // Steps 4–5: while the home is still staged, write the binding; after the
-// rename re-read the shared file and rewrite up to 3 times when a
-// concurrent saveLedger snapshot wiped the fresh label.
-const writeBinding = () => {
-  const state = readAccountsState(dataDir);
-  if (!Object.hasOwn(state.accounts, label)) {
-    state.accounts[label] = {
-      cooldownUntilMs: 0,
-      lastUsedMs: 0,
-      lastError: null,
-    };
-  }
-  state.accounts[label].install = binding.field;
-  writeJsonAtomic(statePath, state);
-};
+// rename re-read the shared file and repair a missing binding if an
+// external writer removed the entire row.
+const writeBinding = (options = {}) => updateAccountInstall(dataDir, label, binding.field, options);
 const bindingOnDisk = () =>
   readAccountsState(dataDir).accounts[label]?.install === binding.field;
 
 if (binding.field !== null) {
   try {
-    writeBinding();
+    writeBinding({ requireNew: true });
   } catch (error) {
     cleanup();
     fail(`could not write the install binding: ${error.message}; staging removed, nothing written`);
@@ -219,7 +210,14 @@ if (binding.field !== null) {
 checkpoint("pre-rename");
 
 try {
-  renameSync(stagingDir, accountDir);
+  writeBinding({
+    ...(binding.field === null ? { requireNew: true, skipMissingDefault: true } : { expectedInstall: binding.field }),
+    publish: () => {
+      if (existsSync(accountDir)) throw new Error("account home already exists");
+      mkdirSync(join(dataDir, "accounts"), { recursive: true, mode: 0o700 });
+      renameSync(stagingDir, accountDir);
+    },
+  });
 } catch (error) {
   cleanup();
   fail(`could not move staging into accounts/: ${error.message}`);
@@ -231,7 +229,7 @@ if (binding.field !== null) {
   let lost;
   try {
     for (let attempt = 0; !bound && attempt < 3; attempt += 1) {
-      writeBinding();
+      writeBinding({ repairMissing: true });
       checkpoint(`rewrite-${attempt + 1}`);
       bound = bindingOnDisk();
     }
@@ -245,20 +243,16 @@ if (binding.field !== null) {
     // Rollback (§4.1 step 5): an account left in accounts/ without its
     // binding would run on the default install's binary — exactly the
     // cross-install launch the contract forbids.
-    rmSync(accountDir, { recursive: true, force: true });
-    const state = readAccountsState(dataDir);
-    delete state.accounts[label];
-    try {
-      writeJsonAtomic(statePath, state);
-    } catch {}
-    checkpoint("rolled-back");
-    fail(
-      lost !== undefined
-        ? `install binding could not be verified (${lost.message}); ` +
-            `the account directory was rolled back — retry add-account from scratch`
-        : `install binding was lost to concurrent accounts-state.json writes 3 times; ` +
-            `the account directory was rolled back — retry add-account from scratch`,
-    );
+    const rolledBack = withAccountsLock(dataDir, (dir) => {
+      if (Object.hasOwn(readAccountsState(dir).accounts, label)) return false;
+      rmSync(accountDir, { recursive: true, force: true });
+      return true;
+    });
+    if (rolledBack) checkpoint("rolled-back");
+    fail(lost?.message
+      ? `install binding could not be verified (${lost.message})${rolledBack ? "; account directory rolled back" : ""}`
+      : "install binding was lost three times; account directory rolled back");
+
   }
 }
 

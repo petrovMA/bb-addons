@@ -11,15 +11,16 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+
+export { readSharedState as readAccountsState, updateAccountInstall } from "../src/pool-state.ts";
+export { isPoolSatellite as isSatellite, withAccountsLock } from "../src/pool-files.ts";
 
 export const INSTALLS_FILE = "agy-installs.json";
 export const INSTALL_NAME_RE = /^[a-z0-9-]{1,32}$/u;
-export const SATELLITE_MARKER = "pool-satellite";
 
 /** §2 п.3: env keys an install record may not carry — the plugin, the
  * shim and the account own them; the whole AGY_* prefix is off-limits. */
@@ -153,47 +154,6 @@ export function defaultInstallBin(registryState) {
     return { bin: record.bin, env: record.env };
   }
   return null; // caller falls back to its own agy resolution
-}
-
-/** The pool-side marker: writes to the shared file on a satellite are
- * wiped by the keeper sync within ~30s — shared-state mutations refuse. */
-export function isSatellite(dataDir) {
-  return existsSync(join(dataDir, SATELLITE_MARKER));
-}
-
-/** Tolerant read of <dataDir>/accounts-state.json → {accounts:{...}}. */
-export function readAccountsState(dataDir) {
-  try {
-    const parsed = JSON.parse(
-      readFileSync(join(dataDir, "accounts-state.json"), "utf8"),
-    );
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      if (
-        parsed.accounts === null ||
-        typeof parsed.accounts !== "object" ||
-        Array.isArray(parsed.accounts)
-      ) {
-        parsed.accounts = {};
-      }
-      return parsed;
-    }
-  } catch {}
-  return { accounts: {} };
-}
-
-/** §4.1: temp file in the same directory + rename — a concurrent reader
- * never sees a half-written shared file. */
-export function writeJsonAtomic(path, obj) {
-  const tmp = join(
-    dirname(path),
-    `.${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`,
-  );
-  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
-}
-
-export function accountsStatePath(dataDir) {
-  return join(dataDir, "accounts-state.json");
 }
 
 /**

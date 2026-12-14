@@ -102,7 +102,7 @@ async function runHarness() {
     const events = join(root, name + ".ndjson");
     const shimProcess = childProcess.spawn(process.execPath, ["--import", import.meta.url, shim, here, "--fake"], {
       env: {
-        ...process.env, AGY_SHIM_REAL_BIN: process.execPath, AGY_SHIM_EVENTS: events,
+        ...process.env, AGY_SHIM_ADMISSION_MODE: "direct", AGY_SHIM_REAL_BIN: process.execPath, AGY_SHIM_EVENTS: events,
         AGY_SHIM_CONTROL: join(root, name + ".ctl"), OUTPUT_TEST_CASE: name,
         OUTPUT_TEST_SIZE: String(size), OUTPUT_TEST_HOLD: triggerShutdown ? "1" : "0",
       },

@@ -10,8 +10,12 @@
  * drift from what the code does.
  */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { registerPoolCli } from "./src/cli.ts";
+import { registerPoolRpc } from "./src/rpc.ts";
 
 export default function plugin(bb: BbPluginApi) {
+  const dispatch = registerPoolRpc(bb);
+  registerPoolCli(bb, dispatch);
   bb.settings.define({
     subagentsDisabled: {
       type: "boolean",

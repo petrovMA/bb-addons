@@ -40,6 +40,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execSync } from "node:child_process";
 import { installTeardown, trackedMkdtemp } from "./harness-teardown.mjs";
+import { mutatePoolState, readPoolState } from "./src/pool-state.ts";
 installTeardown();
 
 const BARE =
@@ -89,6 +90,8 @@ for (const label of ["a1", "a2", "a3"]) {
   mkdirSync(cli, { recursive: true });
   writeFileSync(join(cli, "antigravity-oauth-token"), '{"auth_method":"consumer"}\n');
 }
+mutatePoolState(root, { kind: "reorder", labels: ["a1", "a2", "a3"] });
+mutatePoolState(root, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
 
 const transcriptLines = () =>
   readFileSync(join(root, "stdin.ndjson"), "utf8")
@@ -262,10 +265,63 @@ const readLedger = () => {
 // instance-local files keeps them deterministic (the overlay shadow would
 // otherwise keep stale marks alive until fresher shared.lastUsedMs, and a
 // local pin would shadow the conversations written here — covered separately).
+const normalizeV2Ledger = (ledger) => {
+  const accounts = {};
+  const entries = Object.entries(ledger?.accounts ?? {});
+  const isAlreadyV2 = ledger?.schemaVersion === 2;
+  entries.sort(([ka, a], [kb, b]) => {
+    if (isAlreadyV2) {
+      const oa = Number.isInteger(a?.order) ? a.order : 1e9;
+      const ob = Number.isInteger(b?.order) ? b.order : 1e9;
+      if (oa !== ob) return oa - ob;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    }
+    const pa = typeof a?.priority === "number" ? a.priority : 10;
+    const pb = typeof b?.priority === "number" ? b.priority : 10;
+    if (pa !== pb) return pb - pa;
+    const la = typeof a?.lastUsedMs === "number" ? a.lastUsedMs : 0;
+    const lb = typeof b?.lastUsedMs === "number" ? b.lastUsedMs : 0;
+    if (la !== lb) return la - lb;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  entries.forEach(([k, raw], idx) => {
+    const e = { ...(raw ?? {}) };
+    const order = idx + 1;
+    const prevQuota = e.quotaCooldowns && typeof e.quotaCooldowns === "object" ? e.quotaCooldowns : {};
+    const cMs = typeof e.cooldownUntilMs === "number" ? e.cooldownUntilMs : 0;
+    const parked = e.parkedReason === "tos-disabled" || e.parkedReason === "validation-required";
+    const maxGroupCooldown = Math.max(
+      typeof prevQuota.gemini === "number" ? prevQuota.gemini : 0,
+      typeof prevQuota["3p"] === "number" ? prevQuota["3p"] : 0,
+    );
+    accounts[k] = {
+      ...e,
+      enabled: typeof e.enabled === "boolean" ? e.enabled : true,
+      inventoryPresent: true,
+      order,
+      priority: order,
+      quotaCooldowns:
+        !parked && cMs > Date.now() && maxGroupCooldown < cMs - 1000
+          ? { gemini: cMs, "3p": cMs }
+          : prevQuota,
+      wholeAccountCooldownUntilMs: typeof e.wholeAccountCooldownUntilMs === "number" ? e.wholeAccountCooldownUntilMs : 0,
+      parkedUntilMs: parked ? 8_640_000_000_000_000 : (e.parkedReason === undefined ? 0 : (typeof e.parkedUntilMs === "number" ? e.parkedUntilMs : 0)),
+    };
+  });
+  return {
+    ...(ledger ?? {}),
+    schemaVersion: 2,
+    routingRevision: ledger?.routingRevision ?? 0,
+    pool: { accountSelection: "first", switchThreshold: 0.98, ...(ledger?.pool ?? {}) },
+    accounts,
+  };
+};
+
 const writeLedger = (ledger, pretty = false) => {
+  const out = normalizeV2Ledger(ledger);
   writeFileSync(
     join(root, "accounts-state.json"),
-    pretty ? `${JSON.stringify(ledger, null, 1)}\n` : JSON.stringify(ledger),
+    pretty ? `${JSON.stringify(out, null, 1)}\n` : JSON.stringify(out),
   );
   try { unlinkSync(join(root, "accounts-overlay.json")); } catch { /* absent */ }
   try { unlinkSync(join(root, "conversations-state.json")); } catch { /* absent */ }
@@ -300,14 +356,10 @@ process.env.AGY_FAKE_ONCE_FILE = join(root, ".exit-trailing-once-done");
 {
   // Phases A/B cooled two accounts for 30m; free them so this phase owns a
   // start account plus one free sibling to rotate to.
-  const ledger = readLedger();
   for (const label of ["a1", "a2", "a3"]) {
-    if (ledger.accounts[label] === undefined) {
-      ledger.accounts[label] = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null };
-    }
-    ledger.accounts[label].cooldownUntilMs = 0;
+    mutatePoolState(root, { kind: "clearCooldown", label, group: "all" });
   }
-  writeLedger(ledger, true);
+  try { unlinkSync(join(root, "accounts-overlay.json")); } catch {}
 }
 const spawnsBeforeD = spawns().length;
 await startThread("t-trailing");
@@ -327,14 +379,14 @@ const spawnsBeforeC2 = spawns().length;
 {
   // Free the siblings (phases A/B cooled a1/a3 for 30m), then cool the
   // pinned account: the rebuild must rotate instead of restarting dead.
-  const ledger = readLedger();
   for (const label of ["a1", "a2", "a3"]) {
-    if (ledger.accounts[label] === undefined) {
-      ledger.accounts[label] = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null };
-    }
-    ledger.accounts[label].cooldownUntilMs = 0;
+    mutatePoolState(root, { kind: "clearCooldown", label, group: "all" });
   }
-  ledger.accounts[pinnedLabel].cooldownUntilMs = Date.now() + 3_600_000;
+  const ledger = readLedger();
+  const until = Date.now() + 3_600_000;
+  ledger.accounts[pinnedLabel].cooldownUntilMs = until;
+  ledger.accounts[pinnedLabel].quotaCooldowns = { gemini: until, "3p": until };
+  ledger.accounts[pinnedLabel].cooldownUpdatedAtMs = Date.now();
   ledger.accounts[pinnedLabel].lastError = "test-injected cooldown";
   writeLedger(ledger, true);
 }
@@ -350,9 +402,23 @@ const eligibilityChecks = [];
 const check = (id, ok, detail = "") => eligibilityChecks.push([id, ok, detail]);
 const VERIFY_URL = "https://accounts.google.com/v3/signin/continue?plt=fake-verification&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
 const resetPool = () => {
+  const visible = readPoolState(root)
+    .accounts.filter((a) => a.entry?.inventoryPresent)
+    .map((a) => a.label)
+    .sort();
+  for (const label of visible) {
+    mutatePoolState(root, { kind: "unpark", label });
+    mutatePoolState(root, { kind: "clearCooldown", label, group: "all" });
+    mutatePoolState(root, { kind: "setEnabled", label, enabled: true });
+  }
+  mutatePoolState(root, { kind: "reorder", labels: visible });
+  mutatePoolState(root, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
   const ledger = readLedger();
-  for (const label of ["a1", "a2", "a3"]) {
-    ledger.accounts[label] = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null };
+  for (const label of visible) {
+    if (ledger.accounts[label]) {
+      delete ledger.accounts[label].ineligibleAtMs;
+      ledger.accounts[label].lastError = null;
+    }
   }
   writeLedger(ledger);
 };
@@ -1058,7 +1124,8 @@ const breakerLedger = readLedger();
 check("breaker/three-distinct-then-stop-before-free-fifth",
   breakerReply.error?.message === locationMessage && spawns().length === spawnOffset + 4 &&
   ["a1", "a2", "a3"].every((label) => breakerLedger.accounts[label].ineligibleAtMs > 0) &&
-  breakerLedger.accounts.a4.cooldownUntilMs === 0 && breakerLedger.accounts.a4.ineligibleAtMs === undefined && breakerLedger.accounts.a5 === undefined);
+  breakerLedger.accounts.a4.cooldownUntilMs === 0 && breakerLedger.accounts.a4.ineligibleAtMs === undefined &&
+  (breakerLedger.accounts.a5 === undefined || ((breakerLedger.accounts.a5.cooldownUntilMs ?? 0) === 0 && breakerLedger.accounts.a5.ineligibleAtMs === undefined && (breakerLedger.accounts.a5.lastUsedMs ?? 0) === 0)));
 check("breaker/logs-open-with-original-diagnostic",
   bridgeLog().slice(breakerLogOffset).includes("ineligible breaker open — suspect egress/network, not parking a4"));
 stop("t-breaker");
@@ -1374,7 +1441,8 @@ await sleep(100);
   const writeAcpControl = () =>
     writeFileSync(process.env.AGY_FAKE_CONTROL, JSON.stringify(acpControl, null, 1));
   writeAcpControl();
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {} }, null, 1));
+  mutatePoolState(acpData, { kind: "reorder", labels: ["m1", "m2", "m3", "m4"] });
+  mutatePoolState(acpData, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
 
   const acpTranscript = () =>
     (existsSync(process.env.AGY_FAKE_TRANSCRIPT)
@@ -1391,10 +1459,13 @@ await sleep(100);
     } catch { /* absent */ }
     return { ...shared, conversations: { ...(shared.conversations ?? {}), ...local } };
   };
-  const writeAcpLedger = (ledger) => {
-    writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify(ledger));
+  const writeAcpLedger = (ledger, dropPins = true) => {
+    const out = normalizeV2Ledger(ledger);
+    writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify(out));
     try { unlinkSync(join(acpData, "accounts-overlay.json")); } catch { /* absent */ }
-    try { unlinkSync(join(acpData, "conversations-state.json")); } catch { /* absent */ }
+    if (dropPins) {
+      try { unlinkSync(join(acpData, "conversations-state.json")); } catch { /* absent */ }
+    }
   };
   const readAcpModels = () => {
     try {
@@ -1406,14 +1477,18 @@ await sleep(100);
   // Set lastUsed so `winner` wins the LRU pick; the tos-disabled cooldown
   // is preserved so the parked-account checks stay valid.
   const favor = (winner) => {
-    const ledger = readAcpLedger();
+    const others = ["m1", "m2", "m3", "m4"].filter((l) => l !== winner);
+    mutatePoolState(acpData, { kind: "reorder", labels: [winner, ...others] });
+    mutatePoolState(acpData, { kind: "setPoolConfig", key: "accountSelection", value: "first" });
     for (const label of ["m1", "m2", "m3", "m4"]) {
-      const entry = ledger.accounts[label] ?? { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null };
-      if (entry.parkedReason !== "tos-disabled") entry.cooldownUntilMs = 0;
-      entry.lastUsedMs = label === winner ? 0 : 1_700_000_000_000;
-      ledger.accounts[label] = entry;
+      const ledger = readAcpLedger();
+      if (ledger.accounts[label]?.parkedReason !== "tos-disabled") {
+        mutatePoolState(acpData, { kind: "unpark", label });
+        mutatePoolState(acpData, { kind: "clearCooldown", label, group: "all" });
+      }
     }
-    writeAcpLedger(ledger);
+    try { unlinkSync(join(acpData, "accounts-overlay.json")); } catch { /* absent */ }
+    try { unlinkSync(join(acpData, "conversations-state.json")); } catch { /* absent */ }
   };
   const newsSnapshot = () => ({ m1: acpNews("m1"), m2: acpNews("m2"), m3: acpNews("m3"), m4: acpNews("m4") });
 
@@ -1693,9 +1768,9 @@ await sleep(100);
   await sleep(100);
   const parkedEntry = { cooldownUntilMs: 0, lastUsedMs: 0, lastError: "tos", ineligibleAtMs: 1, parkedReason: "tos-disabled" };
   // H1: no free sibling — honest parked-pool error, zero launches.
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
+  writeAcpLedger({ accounts: {
     m1: { ...parkedEntry }, m2: { ...parkedEntry }, m3: { ...parkedEntry }, m4: { ...parkedEntry },
-  } }, null, 1));
+  } }, false);
   const newsH = newsSnapshot();
   const loadsBeforeH = acpTranscript().filter((l) => l.method === "session/load").length;
   const parkedResumeId = nextId++;
@@ -1715,10 +1790,10 @@ await sleep(100);
       `loads=${acpTranscript().filter((l) => l.method === "session/load").length} before=${loadsBeforeH}`);
 
   // H2: one free sibling — the resume leaves the banned owner for it.
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
+  writeAcpLedger({ accounts: {
     m1: { ...parkedEntry }, m2: { ...parkedEntry }, m4: { ...parkedEntry },
     m3: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null },
-  } }, null, 1));
+  } }, false);
   const newsH2 = newsSnapshot();
   const sibResumeId = nextId++;
   send({ jsonrpc: "2.0", id: sibResumeId, method: "thread/resume",
@@ -1737,19 +1812,19 @@ await sleep(100);
 
   // H3: a turn on a session whose owner is parked — cooldown expired —
   // rotates to the sibling instead of replaying on the banned home.
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
+  writeAcpLedger({ accounts: {
     m1: { ...parkedEntry }, m2: { ...parkedEntry },
     m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null },
     m4: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null },
-  } }, null, 1));
+  } }, false);
   await startModel("t-turn-parked", "fake-model");
   await turnModel("t-turn-parked", "first on m4", "fake-model");
   const newsH3 = newsSnapshot();
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
+  writeAcpLedger({ accounts: {
     m1: { ...parkedEntry }, m2: { ...parkedEntry },
     m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null },
     m4: { ...parkedEntry },
-  } }, null, 1));
+  } }, false);
   await turnModel("t-turn-parked", "must leave the parked owner", "fake-model", 2);
   await sleep(200);
   check("models/turn-on-parked-owner-rotates",
@@ -1764,10 +1839,10 @@ await sleep(100);
   // fails on the turn/start reply alone — no provider.error delta repeats
   // the same text in the thread.
   const errsBeforeH4 = errorsFor("t-turn-parked").length;
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
+  writeAcpLedger({ accounts: {
     m1: { ...parkedEntry }, m2: { ...parkedEntry },
     m3: { ...parkedEntry }, m4: { ...parkedEntry },
-  } }, null, 1));
+  } }, false);
   const dupTurnId = nextId++;
   send({ jsonrpc: "2.0", id: dupTurnId, method: "turn/start",
     params: { threadId: "t-turn-parked", providerThreadId: acpThreads.get("t-turn-parked"),
@@ -2200,6 +2275,52 @@ await sleep(100);
     acpControl.modeByLabel = {};
     writeAcpControl();
   }
+  // agy 1.5.30 words the Claude/GPT 5-hour window as "⚠ 5-hour third-party
+  // usage limit reached…": the same refusal, so the same 3P-only cooldown
+  // (to the stated 4h15m11s) and the same move to a sibling.
+  {
+    const fam3p = "claude-test-model";
+    writeAcpModels({
+      m1: freshRecord([fam3p]), m2: freshRecord([fam3p]),
+      m3: freshRecord([fam3p]), m4: freshRecord([fam3p]),
+    });
+    const savedModelsByLabel = acpControl.modelsByLabel;
+    acpControl.modelsByLabel = {
+      m1: [[fam3p]], m2: [[fam3p]], m3: [[fam3p]], m4: [[fam3p]],
+    };
+    acpControl.modeByLabel = { m1: "quota-text-3p-5h" };
+    writeAcpControl();
+    writeAcpLedger({ accounts: {
+      m1: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 10 },
+      m2: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m4: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+    } });
+    const news5h = newsSnapshot();
+    const log5hOffset = readFileSync(join(acpData, "acp-wrapper.log"), "utf8").length;
+    await startModel("t-quota-3p-5h", fam3p);
+    await turnModel("t-quota-3p-5h", "burn the claude 5-hour window", fam3p);
+    await sleep(400);
+    const e5h = readAcpLedger().accounts.m1 ?? {};
+    const cool5hH = ((e5h.quotaCooldowns?.["3p"] ?? 0) - Date.now()) / 3_600_000;
+    const saw5h = messages.some((m) => m.method === "thread/delta" &&
+      m.params?.threadId === "t-quota-3p-5h" &&
+      JSON.stringify(m.params?.deltas ?? []).includes("usage limit reached"));
+    check("models/third-party-usage-limit-text-cools-3p-and-moves",
+      cool5hH > 4.2 && cool5hH < 4.3 &&
+      !(e5h.quotaCooldowns?.gemini > Date.now()) &&
+      !saw5h &&
+      statuses("t-quota-3p-5h") === "completed" &&
+      acpNews("m2") + acpNews("m3") + acpNews("m4") ===
+        news5h.m2 + news5h.m3 + news5h.m4 + 1 &&
+      /move m1 → m[234] \(quota\)/u.test(
+        readFileSync(join(acpData, "acp-wrapper.log"), "utf8").slice(log5hOffset)),
+      `entry=${JSON.stringify(e5h)} cool5hH=${cool5hH} saw=${saw5h} ` +
+        `statuses=${statuses("t-quota-3p-5h")} news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(news5h)}`);
+    acpControl.modelsByLabel = savedModelsByLabel;
+    acpControl.modeByLabel = {};
+    writeAcpControl();
+  }
   acpControl.modeByLabel = {};
   writeAcpControl();
 
@@ -2346,12 +2467,12 @@ await sleep(100);
   await sleep(100);
   acpControl.modeByLabel = { m2: "validation-error" };
   writeAcpControl();
-  writeFileSync(join(acpData, "accounts-state.json"), JSON.stringify({ accounts: {
+  writeAcpLedger({ accounts: {
     m1: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
     m2: { cooldownUntilMs: 0, lastUsedMs: 500, lastError: null, priority: 10 },
     m3: { cooldownUntilMs: 0, lastUsedMs: 1000, lastError: null, priority: 10 },
     m4: { ...parkedEntry, parkedReason: "tos-disabled" },
-  } }, null, 1));
+  } }, false);
   const newsT = newsSnapshot();
   const resValId = nextId++;
   send({ jsonrpc: "2.0", id: resValId, method: "thread/resume",

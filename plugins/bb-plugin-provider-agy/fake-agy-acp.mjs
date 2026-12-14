@@ -88,7 +88,7 @@ let sessionCounter = 0;
 let sessionId = null;
 let seq = 0;
 const record = (obj) => {
-  if (transcript) appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __env: envRecord, ...obj })}\n`);
+  if (transcript) appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __env: envRecord, __argv: argv, ...obj })}\n`);
 };
 
 // Per-account model catalogs (spec §2.3): a label with an explicit entry
@@ -299,6 +299,12 @@ async function runPrompt(id, text) {
   // the wrapper must swallow it, park the account and move the thread.
   if (text.includes("[[validation]]") || mode === "validation" || (mode === "validation-once" && once("val"))) {
     upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ Verification Required" } });
+    out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
+    return;
+  }
+  // agy 1.5.30 words the Claude/GPT 5-hour window differently again.
+  if (text.includes("[[quota-text-3p-5h]]") || mode === "quota-text-3p-5h") {
+    upd({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h15m11s.\n" } });
     out({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: usage() } });
     return;
   }

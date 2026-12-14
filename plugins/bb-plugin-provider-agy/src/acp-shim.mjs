@@ -38,16 +38,21 @@
  * AGY_SHIM_PRIVATE_TMP_DIR (optional strictly instance-private cleanup root).
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  accessSync,
   appendFileSync,
+  constants,
   existsSync,
   lstatSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   unlinkSync,
   watch,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -399,19 +404,603 @@ function main() {
     process.exit(2);
   }
 
+  const PRIVATE_TMP_DIR = process.env.AGY_SHIM_PRIVATE_TMP_DIR || null;
+
+  function realpathOrNull(path) {
+    try {
+      return realpathSync(path);
+    } catch {
+      return null;
+    }
+  }
+
+  function sameOrAncestor(candidate, target) {
+    if (candidate === target) return true;
+    const prefix = candidate === sep ? candidate : `${candidate}${sep}`;
+    return target.startsWith(prefix);
+  }
+
+  function rejectPrivateTmp(reason) {
+    return { action: "reject", reason };
+  }
+
+  // The only recursive deletion a shim may perform is its strictly private
+  // directory. Validation is fail-closed: an unreadable realpath, a symlink, a
+  // foreign owner, or overlap/ancestry with any shared path means "do nothing".
+  function assessPrivateTmpDir() {
+    if (PRIVATE_TMP_DIR === null) return { action: "none" };
+    if (!isAbsolute(PRIVATE_TMP_DIR)) {
+      return rejectPrivateTmp("not an absolute path");
+    }
+    let st;
+    try {
+      st = lstatSync(PRIVATE_TMP_DIR);
+    } catch (err) {
+      if (err?.code === "ENOENT") return { action: "none" };
+      return rejectPrivateTmp(`lstat failed: ${err?.message ?? String(err)}`);
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      return rejectPrivateTmp("not a real directory");
+    }
+    if (typeof process.getuid !== "function" || st.uid !== process.getuid()) {
+      return rejectPrivateTmp("owner is not the shim uid");
+    }
+    const candidate = realpathOrNull(PRIVATE_TMP_DIR);
+    if (candidate === null) return rejectPrivateTmp("realpath failed");
+
+    const bases = [
+      ["filesystem root", sep],
+      ["tmpdir", tmpdir()],
+    ];
+    if (typeof process.env.HOME === "string" && process.env.HOME.length > 0) {
+      bases.push(["HOME", process.env.HOME]);
+    }
+    for (const [label, base] of bases) {
+      const realBase = realpathOrNull(base);
+      if (realBase === null) return rejectPrivateTmp(`${label} realpath failed`);
+      if (sameOrAncestor(candidate, realBase)) {
+        return rejectPrivateTmp(`is ${label} or its ancestor`);
+      }
+    }
+
+    let cwd;
+    try {
+      cwd = process.cwd();
+    } catch (err) {
+      return rejectPrivateTmp(`cwd unavailable: ${err?.message ?? String(err)}`);
+    }
+    const shared = [
+      ["shim script directory", dirname(process.argv[1] ?? "")],
+      ["cwd", cwd],
+      ["real agy binary", REAL_BIN],
+    ];
+    if (EVENTS_FILE !== null) shared.push(["events directory", dirname(EVENTS_FILE)]);
+    if (CONTROL_FILE !== null) shared.push(["control directory", dirname(CONTROL_FILE)]);
+    if (STDERR_FILE !== null) shared.push(["stderr directory", dirname(STDERR_FILE)]);
+    for (const [label, sharedPath] of shared) {
+      if (typeof sharedPath !== "string" || sharedPath.length === 0) {
+        return rejectPrivateTmp(`${label} is empty`);
+      }
+      const realShared = realpathOrNull(sharedPath);
+      if (realShared === null) return rejectPrivateTmp(`${label} realpath failed`);
+      if (sameOrAncestor(candidate, realShared)) {
+        return rejectPrivateTmp(`is ${label} or its ancestor`);
+      }
+      if (sameOrAncestor(realShared, candidate)) {
+        return rejectPrivateTmp(`is inside ${label}`);
+      }
+    }
+    return { action: "delete", path: PRIVATE_TMP_DIR };
+  }
+
+  function cleanupPrivateTmpDir() {
+    const plan = assessPrivateTmpDir();
+    if (plan.action === "none") return;
+    if (plan.action === "reject") {
+      shimDiag(`private tmp cleanup refused for ${PRIVATE_TMP_DIR}: ${plan.reason}`);
+      return;
+    }
+    try {
+      rmSync(plan.path, { recursive: true, force: true });
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        shimDiag(`private tmp cleanup failed for ${plan.path}: ${err?.message ?? String(err)}`);
+      }
+    }
+  }
+
+  // --- Admission & rejection mode (spec §2.3) --------------------------------
+
+  const POOL_ENV_KEYS = [
+    "AGY_SHIM_SESSION_SECRET",
+    "AGY_SHIM_ADMISSION_DATA_DIR",
+    "AGY_SHIM_ADMISSION_LABEL",
+    "AGY_SHIM_ADMISSION_ENABLED_EPOCH",
+    "AGY_SHIM_ADMISSION_INSTALL",
+  ];
+  const INSTALL_NAME_RE = /^[a-z0-9-]{1,32}$/u;
+  const SECRET_RE = /^[A-Za-z0-9_-]{43}$/u;
+  const EPOCH_RE = /^(?:0|[1-9]\d*)$/u;
+  const SHIM_INSTANCES_TTL_MS = 7 * 86_400_000;
+  const FORBIDDEN_INSTALL_ENV_EXACT = new Set([
+    "HOME",
+    "ELECTRON_RUN_AS_NODE",
+    "GEMINI_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+  ]);
+  const FORBIDDEN_INSTALL_ENV_PROXY = new Set([
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+  ]);
+
+  function validLabel(label) {
+    return typeof label === "string" && label.length > 0 &&
+      label !== "." && label !== ".." && !/[\x00/\\]/u.test(label);
+  }
+
+  function validateAdmissionConfig() {
+    const mode = process.env.AGY_SHIM_ADMISSION_MODE;
+    if (mode !== "pool" && mode !== "direct") {
+      return { ok: false, reason: "missing or unknown admission mode" };
+    }
+    if (mode === "direct") {
+      for (const key of POOL_ENV_KEYS) {
+        if (Object.hasOwn(process.env, key) && process.env[key] !== undefined) {
+          return { ok: false, reason: "pool parameter present in direct mode" };
+        }
+      }
+      return { ok: true, mode: "direct" };
+    }
+    for (const key of POOL_ENV_KEYS) {
+      if (!Object.hasOwn(process.env, key) || typeof process.env[key] !== "string") {
+        return { ok: false, reason: `missing pool parameter ${key}` };
+      }
+    }
+    const sessionSecret = process.env.AGY_SHIM_SESSION_SECRET;
+    if (!SECRET_RE.test(sessionSecret)) {
+      return { ok: false, reason: "invalid session secret format" };
+    }
+    const rawDataDir = process.env.AGY_SHIM_ADMISSION_DATA_DIR;
+    if (!isAbsolute(rawDataDir)) {
+      return { ok: false, reason: "admission data dir must be absolute" };
+    }
+    let canonicalDir;
+    try {
+      canonicalDir = realpathSync(rawDataDir);
+      if (!statSync(canonicalDir).isDirectory()) {
+        return { ok: false, reason: "admission data dir is not a directory" };
+      }
+    } catch {
+      return { ok: false, reason: "admission data dir is inaccessible" };
+    }
+    const label = process.env.AGY_SHIM_ADMISSION_LABEL;
+    if (!validLabel(label)) {
+      return { ok: false, reason: "invalid admission label" };
+    }
+    const rawEpoch = process.env.AGY_SHIM_ADMISSION_ENABLED_EPOCH;
+    if (!EPOCH_RE.test(rawEpoch) || !Number.isSafeInteger(Number(rawEpoch))) {
+      return { ok: false, reason: "invalid admission enabledEpoch" };
+    }
+    const enabledEpoch = Number(rawEpoch);
+    let install = null;
+    try {
+      const parsedInstall = JSON.parse(process.env.AGY_SHIM_ADMISSION_INSTALL);
+      if (parsedInstall !== null && (typeof parsedInstall !== "string" || !INSTALL_NAME_RE.test(parsedInstall))) {
+        return { ok: false, reason: "invalid admission install" };
+      }
+      install = parsedInstall;
+    } catch {
+      return { ok: false, reason: "malformed admission install JSON" };
+    }
+    return {
+      ok: true,
+      mode: "pool",
+      sessionSecret,
+      sessionKey: createHash("sha256").update(sessionSecret, "utf8").digest("hex"),
+      canonicalDir,
+      label,
+      enabledEpoch,
+      install,
+    };
+  }
+
+  function waitTestPause(pauseEnvKey, readyEnvKey) {
+    const pauseFile = process.env[pauseEnvKey];
+    if (!pauseFile) return;
+    const readyFile = process.env[readyEnvKey];
+    if (readyFile) {
+      try { writeFileSync(readyFile, `${process.pid}\n`); } catch {}
+    }
+    const deadline = Date.now() + 15_000;
+    const sab = new Int32Array(new SharedArrayBuffer(4));
+    while (existsSync(pauseFile) && Date.now() < deadline) {
+      Atomics.wait(sab, 0, 0, 15);
+    }
+  }
+
+  function isShimInstallAvailable(canonicalDir, expectedInstall) {
+    const installsPath = join(canonicalDir, "agy-installs.json");
+    let rawText;
+    try {
+      rawText = readFileSync(installsPath, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return expectedInstall === null;
+      }
+      return false;
+    }
+    let doc;
+    try {
+      doc = JSON.parse(rawText);
+    } catch {
+      return false;
+    }
+    if (!doc || typeof doc !== "object" || Array.isArray(doc) ||
+        !doc.installs || typeof doc.installs !== "object" || Array.isArray(doc.installs)) {
+      return false;
+    }
+    for (const [name, rec] of Object.entries(doc.installs)) {
+      if (!INSTALL_NAME_RE.test(name) || !rec || typeof rec !== "object" || Array.isArray(rec)) {
+        return false;
+      }
+      if (typeof rec.bin !== "string" || !rec.bin.startsWith("/")) return false;
+      if (rec.env !== undefined) {
+        if (!rec.env || typeof rec.env !== "object" || Array.isArray(rec.env)) return false;
+        for (const [k, v] of Object.entries(rec.env)) {
+          if (typeof v !== "string") return false;
+          if (
+            FORBIDDEN_INSTALL_ENV_EXACT.has(k) ||
+            FORBIDDEN_INSTALL_ENV_PROXY.has(k.toUpperCase()) ||
+            k.startsWith("AGY_")
+          ) {
+            return false;
+          }
+        }
+      }
+    }
+    if (typeof doc.default !== "string" || !Object.hasOwn(doc.installs, doc.default)) {
+      return false;
+    }
+    const targetName = expectedInstall ?? doc.default;
+    if (!Object.hasOwn(doc.installs, targetName)) return false;
+    const bin = doc.installs[targetName].bin;
+    try {
+      accessSync(bin, constants.X_OK);
+      return statSync(bin).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  function checkPoolAdmission(canonicalDir, expectedLabel, expectedEpoch, expectedInstall) {
+    const satellite = existsSync(join(canonicalDir, "pool-satellite"));
+    const tokenPath = join(
+      canonicalDir,
+      "accounts",
+      expectedLabel,
+      ".gemini",
+      "antigravity-cli",
+      "antigravity-oauth-token",
+    );
+    let homeIsDir = false;
+    try {
+      homeIsDir = statSync(join(canonicalDir, "accounts", expectedLabel)).isDirectory();
+    } catch {
+      homeIsDir = false;
+    }
+    if (!homeIsDir || !existsSync(tokenPath)) {
+      return false;
+    }
+    if (!isShimInstallAvailable(canonicalDir, expectedInstall)) {
+      return false;
+    }
+    const statePath = join(canonicalDir, "accounts-state.json");
+    let raw;
+    try {
+      raw = JSON.parse(readFileSync(statePath, "utf8"));
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        if (satellite) return false;
+        return expectedEpoch === 0 && expectedInstall === null;
+      }
+      throw err;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Invalid accounts-state.json");
+    }
+    if (raw.schemaVersion === 2) {
+      const accounts = raw.accounts;
+      if (!accounts || typeof accounts !== "object" || Array.isArray(accounts)) {
+        throw new Error("Invalid accounts-state.json");
+      }
+      const entry = Object.hasOwn(accounts, expectedLabel) ? accounts[expectedLabel] : undefined;
+      if (entry === undefined) {
+        if (satellite) return false;
+        return expectedEpoch === 0 && expectedInstall === null;
+      }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error("Invalid accounts-state.json");
+      }
+      if (satellite && entry.inventoryPresent !== true) {
+        return false;
+      }
+      return (
+        entry.enabled === true &&
+        (entry.enabledEpoch ?? 0) === expectedEpoch &&
+        (entry.install ?? null) === expectedInstall
+      );
+    }
+    if (raw.schemaVersion === undefined || raw.schemaVersion === 1) {
+      const accounts = raw.accounts === undefined ? {} : raw.accounts;
+      if (!accounts || typeof accounts !== "object" || Array.isArray(accounts)) {
+        throw new Error("Invalid accounts-state.json");
+      }
+      const entry = Object.hasOwn(accounts, expectedLabel) ? accounts[expectedLabel] : undefined;
+      if (entry === undefined) {
+        if (satellite) return false;
+        return expectedEpoch === 0 && expectedInstall === null;
+      }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error("Invalid accounts-state.json");
+      }
+      if (entry.install !== undefined && typeof entry.install !== "string") {
+        throw new Error("Invalid legacy install binding");
+      }
+      const p = entry.priority;
+      const legacyPriority = typeof p === "number" && Number.isInteger(p) && p >= 0 ? p : 10;
+      return (
+        legacyPriority !== 0 &&
+        expectedEpoch === 0 &&
+        (entry.install ?? null) === expectedInstall
+      );
+    }
+    throw new Error("Unsupported accounts-state schemaVersion");
+  }
+
+  function withShimLock(canonicalDir, fn) {
+    const sqlite = process.getBuiltinModule("node:sqlite");
+    const db = new sqlite.DatabaseSync(join(canonicalDir, "accounts-state.lock.sqlite"));
+    try {
+      db.exec("PRAGMA busy_timeout = 2000");
+      db.exec("BEGIN IMMEDIATE");
+      const res = fn(db);
+      db.exec("COMMIT");
+      return res;
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    } finally {
+      db.close();
+    }
+  }
+
+  function ensureShimInstancesTable(db) {
+    db.exec(`CREATE TABLE IF NOT EXISTS shim_instances (
+      session_key TEXT PRIMARY KEY,
+      thread_id TEXT,
+      label TEXT,
+      active_seq INTEGER NOT NULL,
+      last_handled_seq INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL
+    )`);
+  }
+
+  function enterRejectionMode(errorPayload, exitCode = 78, orderlyDiagReason = null) {
+    if (CONTROL_FILE) {
+      try { unlinkSync(CONTROL_FILE); } catch {}
+    }
+    const writeQueue = [];
+    let writing = false;
+    let exiting = false;
+    let rejectReason = orderlyDiagReason;
+
+    const finalizeExit = () => {
+      cleanupPrivateTmpDir();
+      if (
+        STDERR_FILE !== null &&
+        (rejectReason === "stdin-eof" || rejectReason?.startsWith("sig-"))
+      ) {
+        stderrFileGone = true;
+        try { unlinkSync(STDERR_FILE); } catch {}
+      }
+      if (
+        process.stdout.destroyed ||
+        process.stdout.writableEnded ||
+        process.stdout.writableLength === 0
+      ) {
+        process.exit(exitCode);
+      }
+      process.stdout.write("", () => process.exit(exitCode));
+    };
+
+    const pumpWrites = () => {
+      if (writing) return;
+      if (writeQueue.length === 0) {
+        if (exiting) finalizeExit();
+        return;
+      }
+      writing = true;
+      const nextLine = writeQueue.shift();
+      try {
+        process.stdout.write(`${nextLine}\n`, () => {
+          writing = false;
+          pumpWrites();
+        });
+      } catch {
+        writing = false;
+        if (exiting) finalizeExit();
+      }
+    };
+
+    const enqueueWrite = (obj) => {
+      writeQueue.push(JSON.stringify(obj));
+      pumpWrites();
+    };
+
+    const rlReject = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const triggerExit = (reason) => {
+      if (exiting) return;
+      exiting = true;
+      rejectReason = reason;
+      clearInterval(ppidWatch);
+      clearTimeout(safetyTimer);
+      try { rlReject.close(); } catch {}
+      pumpWrites();
+    };
+
+    rlReject.on("line", (line) => {
+      if (exiting || line.trim().length === 0) return;
+      let msg = null;
+      try { msg = JSON.parse(line); } catch {}
+      if (
+        msg &&
+        typeof msg === "object" &&
+        !Array.isArray(msg) &&
+        msg.id !== undefined &&
+        typeof msg.method === "string"
+      ) {
+        enqueueWrite({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: errorPayload,
+        });
+      }
+    });
+    rlReject.on("close", () => triggerExit("stdin-eof"));
+    process.stdin.on("error", () => {});
+    process.stdout.on("error", (err) => {
+      if (err?.code === "EPIPE") triggerExit("epipe");
+    });
+
+    const ownerPpid = process.ppid;
+    const ppidWatch = setInterval(() => {
+      if (process.ppid !== ownerPpid) {
+        triggerExit("parent-death");
+      }
+    }, 50);
+    ppidWatch.unref?.();
+
+    const parsedTimeout = Number(process.env.AGY_SHIM_REJECT_TIMEOUT_MS);
+    const safetyMs =
+      Number.isFinite(parsedTimeout) && parsedTimeout > 0
+        ? Math.min(120_000, Math.floor(parsedTimeout))
+        : 115_000;
+    const safetyTimer = setTimeout(() => {
+      triggerExit("reject-timeout");
+    }, safetyMs);
+    safetyTimer.unref?.();
+
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      process.on(signal, () => triggerExit(`sig-${signal.toLowerCase()}`));
+    }
+  }
+
+  const admission = validateAdmissionConfig();
+  if (!admission.ok) {
+    shimDiag(`invalid admission configuration (${admission.reason})`);
+    emitEvent({ t: "shim-shutdown", reason: "config-invalid", code: "AGY_SHIM_CONFIG_INVALID" });
+    enterRejectionMode({
+      code: -32000,
+      data: { code: "AGY_SHIM_CONFIG_INVALID" },
+      message: "Antigravity shim admission configuration is invalid",
+    });
+    return;
+  }
+
   // Desktop bb runs this shim on its Electron binary with ELECTRON_RUN_AS_NODE=1
   // (spec §12.5); agy and its node children must not inherit that mode.
+  // Spec §2.3: strip all AGY_SHIM_* variables from child env in both modes.
   const childEnv = { ...process.env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
+  for (const key of Object.keys(childEnv)) {
+    if (key.startsWith("AGY_SHIM_")) {
+      delete childEnv[key];
+    }
+  }
 
-  const child = spawn(REAL_BIN, process.argv.slice(2), {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: childEnv,
-    // Own process group: shutdown kills the whole agy tree with kill(-pid)
-    // instead of orphaning agy's node grandchildren on the init system
-    // (incident 16.11: 432 shim orphans, 6.1 GB RSS — spec §12.2.2).
-    detached: true,
-  });
+  let instanceSeq = 0;
+  let child = null;
+  if (admission.mode === "pool") {
+    waitTestPause("AGY_SHIM_TEST_PAUSE_SPAWN_FILE", "AGY_SHIM_TEST_SPAWN_READY_FILE");
+    let startupOutcome;
+    try {
+      startupOutcome = withShimLock(admission.canonicalDir, (db) => {
+        ensureShimInstancesTable(db);
+        const nowMs = Date.now();
+        db.prepare("DELETE FROM shim_instances WHERE updated_ms < ?").run(
+          nowMs - SHIM_INSTANCES_TTL_MS,
+        );
+        const existing = db
+          .prepare("SELECT active_seq FROM shim_instances WHERE session_key = ?")
+          .get(admission.sessionKey);
+        if (existing !== undefined) {
+          instanceSeq = Number(existing.active_seq) + 1;
+          db.prepare(
+            `UPDATE shim_instances
+             SET active_seq = ?, updated_ms = ?, thread_id = COALESCE(thread_id, ?), label = COALESCE(label, ?)
+             WHERE session_key = ?`,
+          ).run(instanceSeq, nowMs, THREAD_ID, admission.label, admission.sessionKey);
+        } else {
+          instanceSeq = 1;
+          db.prepare(
+            `INSERT INTO shim_instances (session_key, thread_id, label, active_seq, last_handled_seq, updated_ms)
+             VALUES (?, ?, ?, 1, 0, ?)`,
+          ).run(admission.sessionKey, THREAD_ID, admission.label, nowMs);
+        }
+        const allowed = checkPoolAdmission(
+          admission.canonicalDir,
+          admission.label,
+          admission.enabledEpoch,
+          admission.install,
+        );
+        if (!allowed) {
+          return { allowed: false, instanceSeq };
+        }
+        const spawned = spawn(REAL_BIN, process.argv.slice(2), {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: childEnv,
+          detached: true,
+        });
+        return { allowed: true, instanceSeq, child: spawned };
+      });
+    } catch {
+      shimDiag("account admission lock failed at startup");
+      enterRejectionMode({
+        code: -32000,
+        data: { code: "AGY_SHIM_ADMISSION_ERROR" },
+        message: "Antigravity account admission check failed",
+      });
+      return;
+    }
+    if (!startupOutcome.allowed) {
+      emitEvent({
+        t: "shim-shutdown",
+        reason: "account-disabled",
+        code: "AGY_ACCOUNT_DISABLED",
+        sessionKey: admission.sessionKey,
+        instanceSeq: startupOutcome.instanceSeq,
+      });
+      shimDiag("account admission denied at startup");
+      enterRejectionMode({
+        code: -32000,
+        data: { code: "AGY_ACCOUNT_DISABLED" },
+        message: `[AGY_SHIM_ACCOUNT_DISABLED:${admission.sessionSecret}:${startupOutcome.instanceSeq}] Antigravity account is disabled`,
+      });
+      return;
+    }
+    child = startupOutcome.child;
+  } else {
+    child = spawn(REAL_BIN, process.argv.slice(2), {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: childEnv,
+      // Own process group: shutdown kills the whole agy tree with kill(-pid)
+      // instead of orphaning agy's node grandchildren on the init system
+      // (incident 16.11: 432 shim orphans, 6.1 GB RSS — spec §12.2.2).
+      detached: true,
+    });
+  }
 
   // PID identity is captured immediately: after the child is reaped the numeric
   // PID may be reused, so every later /proc access must prove (pid, starttime).
@@ -728,6 +1317,97 @@ function main() {
 
   function dispatchClientMessage(line, msg) {
     if (msg && msg.method !== undefined && msg.id !== undefined) {
+      if (msg.method === "session/prompt" && admission.mode === "pool") {
+        waitTestPause("AGY_SHIM_TEST_PAUSE_PROMPT_FILE", "AGY_SHIM_TEST_PROMPT_READY_FILE");
+        let promptOutcome;
+        try {
+          promptOutcome = withShimLock(admission.canonicalDir, (db) => {
+            ensureShimInstancesTable(db);
+            const row = db
+              .prepare("SELECT active_seq FROM shim_instances WHERE session_key = ?")
+              .get(admission.sessionKey);
+            const seqOk = row !== undefined && Number(row.active_seq) === instanceSeq;
+            const admitted =
+              seqOk &&
+              !shuttingDown &&
+              !child.stdin.destroyed &&
+              !child.stdin.writableEnded &&
+              checkPoolAdmission(
+                admission.canonicalDir,
+                admission.label,
+                admission.enabledEpoch,
+                admission.install,
+              );
+            if (!admitted) {
+              return { allowed: false };
+            }
+            pendingClientRequests.set(msg.id, {
+              method: msg.method,
+              sessionId: msg.params?.sessionId ?? null,
+            });
+            if (suppressReplay && boundaryArmed) {
+              suppressReplay = false;
+              emitEvent({ t: "replay-abort", dropped: droppedReplay, reason: "reprompt" });
+            }
+            promptTailNorm = promptTextTail(msg.params);
+            boundaryArmed = true;
+            echoBuf = "";
+            promptToolCalls.set(msg.id, 0);
+            activePromptId = msg.id;
+            userEchoSeen = false;
+            shortTailMode = promptTailNorm === null || promptTailNorm.length < 16;
+            replayDeadline = Date.now() + REPLAY_DEADLINE_MS;
+            if (suppressReplay) armReplayFallback();
+            writeChild(line);
+            emitEvent({ t: "prompt-dispatched", requestId: msg.id });
+            return { allowed: true };
+          });
+        } catch {
+          try {
+            process.stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: {
+                  code: -32000,
+                  data: { code: "AGY_SHIM_ADMISSION_ERROR" },
+                  message: "Antigravity account admission check failed",
+                },
+              })}\n`,
+            );
+          } catch {}
+          return;
+        }
+        if (!promptOutcome.allowed) {
+          const disabledMsg = `[AGY_SHIM_ACCOUNT_DISABLED:${admission.sessionSecret}:${instanceSeq}] Antigravity account is disabled`;
+          emitEvent({
+            t: "prompt-result",
+            sessionId: msg.params?.sessionId ?? sessionId,
+            requestId: msg.id,
+            code: "AGY_ACCOUNT_DISABLED",
+            sessionKey: admission.sessionKey,
+            instanceSeq,
+            toolCalls: 0,
+            usage: null,
+            error: { code: -32000, message: "Antigravity account is disabled" },
+          });
+          shimDiag("session/prompt denied: account disabled or epoch mismatch");
+          try {
+            process.stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: {
+                  code: -32000,
+                  data: { code: "AGY_ACCOUNT_DISABLED" },
+                  message: disabledMsg,
+                },
+              })}\n`,
+            );
+          } catch {}
+        }
+        return;
+      }
       pendingClientRequests.set(msg.id, {
         method: msg.method,
         sessionId: msg.params?.sessionId ?? null,
@@ -1060,115 +1740,11 @@ function main() {
   const SHUTDOWN_KILL_CONTROL_MS = 100;
   const SHUTDOWN_CLOSE_WAIT_MS = 300;
   const SHUTDOWN_DEADLINE_MS = 1_500;
-  const PRIVATE_TMP_DIR = process.env.AGY_SHIM_PRIVATE_TMP_DIR || null;
   let shuttingDown = false;
   let shutdownFinished = false;
   let childCloseExitCode = null;
   let closeWaitTimer = null;
   let activeShutdownReason = null;
-
-  function realpathOrNull(path) {
-    try {
-      return realpathSync(path);
-    } catch {
-      return null;
-    }
-  }
-
-  function sameOrAncestor(candidate, target) {
-    if (candidate === target) return true;
-    const prefix = candidate === sep ? candidate : `${candidate}${sep}`;
-    return target.startsWith(prefix);
-  }
-
-  function rejectPrivateTmp(reason) {
-    return { action: "reject", reason };
-  }
-
-  // The only recursive deletion a shim may perform is its strictly private
-  // directory. Validation is fail-closed: an unreadable realpath, a symlink, a
-  // foreign owner, or overlap/ancestry with any shared path means "do nothing".
-  function assessPrivateTmpDir() {
-    if (PRIVATE_TMP_DIR === null) return { action: "none" };
-    if (!isAbsolute(PRIVATE_TMP_DIR)) {
-      return rejectPrivateTmp("not an absolute path");
-    }
-    let st;
-    try {
-      st = lstatSync(PRIVATE_TMP_DIR);
-    } catch (err) {
-      if (err?.code === "ENOENT") return { action: "none" };
-      return rejectPrivateTmp(`lstat failed: ${err?.message ?? String(err)}`);
-    }
-    if (!st.isDirectory() || st.isSymbolicLink()) {
-      return rejectPrivateTmp("not a real directory");
-    }
-    if (typeof process.getuid !== "function" || st.uid !== process.getuid()) {
-      return rejectPrivateTmp("owner is not the shim uid");
-    }
-    const candidate = realpathOrNull(PRIVATE_TMP_DIR);
-    if (candidate === null) return rejectPrivateTmp("realpath failed");
-
-    const bases = [
-      ["filesystem root", sep],
-      ["tmpdir", tmpdir()],
-    ];
-    if (typeof process.env.HOME === "string" && process.env.HOME.length > 0) {
-      bases.push(["HOME", process.env.HOME]);
-    }
-    for (const [label, base] of bases) {
-      const realBase = realpathOrNull(base);
-      if (realBase === null) return rejectPrivateTmp(`${label} realpath failed`);
-      if (sameOrAncestor(candidate, realBase)) {
-        return rejectPrivateTmp(`is ${label} or its ancestor`);
-      }
-    }
-
-    let cwd;
-    try {
-      cwd = process.cwd();
-    } catch (err) {
-      return rejectPrivateTmp(`cwd unavailable: ${err?.message ?? String(err)}`);
-    }
-    const shared = [
-      ["shim script directory", dirname(process.argv[1] ?? "")],
-      ["cwd", cwd],
-      ["real agy binary", REAL_BIN],
-    ];
-    if (EVENTS_FILE !== null) shared.push(["events directory", dirname(EVENTS_FILE)]);
-    if (CONTROL_FILE !== null) shared.push(["control directory", dirname(CONTROL_FILE)]);
-    if (STDERR_FILE !== null) shared.push(["stderr directory", dirname(STDERR_FILE)]);
-    for (const [label, sharedPath] of shared) {
-      if (typeof sharedPath !== "string" || sharedPath.length === 0) {
-        return rejectPrivateTmp(`${label} is empty`);
-      }
-      const realShared = realpathOrNull(sharedPath);
-      if (realShared === null) return rejectPrivateTmp(`${label} realpath failed`);
-      if (sameOrAncestor(candidate, realShared)) {
-        return rejectPrivateTmp(`is ${label} or its ancestor`);
-      }
-      if (sameOrAncestor(realShared, candidate)) {
-        return rejectPrivateTmp(`is inside ${label}`);
-      }
-    }
-    return { action: "delete", path: PRIVATE_TMP_DIR };
-  }
-
-  function cleanupPrivateTmpDir() {
-    const plan = assessPrivateTmpDir();
-    if (plan.action === "none") return;
-    if (plan.action === "reject") {
-      shimDiag(`private tmp cleanup refused for ${PRIVATE_TMP_DIR}: ${plan.reason}`);
-      return;
-    }
-    try {
-      rmSync(plan.path, { recursive: true, force: true });
-    } catch (err) {
-      if (err?.code !== "ENOENT") {
-        shimDiag(`private tmp cleanup failed for ${plan.path}: ${err?.message ?? String(err)}`);
-      }
-    }
-  }
 
   function finishShutdown(code) {
     if (shutdownFinished) return;

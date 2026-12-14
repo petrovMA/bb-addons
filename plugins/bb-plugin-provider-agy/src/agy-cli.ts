@@ -18,9 +18,15 @@
  * cumulative for the whole conversation, while a step's `usage` is that
  * turn's.
  */
+import { createHash } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import type { AgyUsageQuotaSnapshot, QuotaGroup } from "./accounts.js";
+import type {
+  AgyUsageQuotaSnapshot,
+  QuotaGroup,
+  UsageGroupObservation,
+  UsageWindowObservation,
+} from "./accounts.ts";
 
 /** Reasoning levels bb may send, mapped onto agy's `--effort` ladder. */
 export function agyEffort(reasoningLevel: string | undefined): string | null {
@@ -393,12 +399,67 @@ export function parseAgyModelsOutput(
  * still fails every prompt pre-flight with `429 Individual quota reached`.
  */
 const MIN_USABLE_BUCKET_FRACTION = 0.01;
+const ISO_8601_WITH_TZ_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/u;
+const STANDARD_BUCKET_ID_RE =
+  /^(?:(?:gemini|3p|claude|gpt|third[-_]party|orchestrator)[-_])?(weekly|[1-9]\d*[mhd])$/u;
+const SUFFIX_WINDOW_RE = /(?:^|[-_])(weekly|[1-9]\d*[mhd])$/u;
+
+function parseWindowDurationMs(token: string): number | null {
+  const norm = token.trim().toLowerCase();
+  if (norm === "weekly" || norm === "7d") return 604_800_000;
+  if (norm === "5h") return 18_000_000;
+  const m = /^([1-9]\d*)(m|h|d)$/u.exec(norm);
+  if (m === null) return null;
+  const count = Number(m[1]);
+  const unit = m[2];
+  const mult = unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
+  const ms = count * mult;
+  return Number.isSafeInteger(count) && Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
+function resolveGroupFromName(rawName: string): QuotaGroup | null {
+  const normalized = rawName.trim().replace(/\s+/gu, " ");
+  if (normalized.length === 0) return null;
+  const is3p = /\b(?:claude|gpt|3p|third[- ]?party)\b/iu.test(normalized);
+  const isGemini = /\b(?:gemini|orchestrator)\b/iu.test(normalized);
+  if (is3p && !isGemini) return "3p";
+  if (isGemini && !is3p) return "gemini";
+  return null;
+}
+
+function canonicalBucketId(normId: string, durationMs: number | null): string {
+  if (durationMs !== null) {
+    if (normId.length === 0) {
+      return `duration:${durationMs}`;
+    }
+    const std = STANDARD_BUCKET_ID_RE.exec(normId.toLowerCase());
+    if (std !== null && parseWindowDurationMs(std[1]) === durationMs) {
+      return `duration:${durationMs}`;
+    }
+  }
+  const digest = createHash("sha256")
+    .update(JSON.stringify([normId, durationMs]), "utf8")
+    .digest("hex");
+  return `hash:${digest}`;
+}
+
+function compareUsageWindows(a: UsageWindowObservation, b: UsageWindowObservation): number {
+  if (a.durationMs !== null && b.durationMs !== null) {
+    if (a.durationMs !== b.durationMs) return a.durationMs - b.durationMs;
+  } else if (a.durationMs !== null) {
+    return -1;
+  } else if (b.durationMs !== null) {
+    return 1;
+  }
+  return a.bucketId < b.bucketId ? -1 : a.bucketId > b.bucketId ? 1 : 0;
+}
 
 /**
  * Parse `agy --output-format json -p /usage` stdout into per-group exhaustion
- * reset timestamps. Returns `null` when the output is not a valid `/usage`
- * command payload (e.g. an offline fake binary that does not implement `/usage`),
- * leaving existing ledger cooldowns untouched.
+ * reset timestamps and full window observations (§3.1). Returns `null` when
+ * the output is not a valid `/usage` command payload or contains no useful
+ * recognized buckets, leaving existing ledger cooldowns untouched.
  */
 export function parseAgyUsageQuota(
   stdout: string,
@@ -420,73 +481,229 @@ export function parseAgyUsageQuota(
   if (data === null || !Array.isArray(data.groups)) {
     return null;
   }
+
+  interface MutableBucket {
+    window: UsageWindowObservation;
+    allRowsConfirmed: boolean;
+  }
+  const groupAcc: Record<
+    QuotaGroup,
+    {
+      touched: boolean;
+      hasIncompleteRows: boolean;
+      buckets: Map<string, MutableBucket>;
+      unconfirmedIds: Set<string>;
+    }
+  > = {
+    gemini: {
+      touched: false,
+      hasIncompleteRows: false,
+      buckets: new Map(),
+      unconfirmedIds: new Set(),
+    },
+    "3p": {
+      touched: false,
+      hasIncompleteRows: false,
+      buckets: new Map(),
+      unconfirmedIds: new Set(),
+    },
+  };
+
   let sawAnyBucket = false;
-  let geminiExhausted = false;
-  let geminiResetAtMs = 0;
-  let threePartyExhausted = false;
-  let threePartyResetAtMs = 0;
   for (const rawGroup of data.groups) {
     const grp = record(rawGroup);
     if (grp === null || !Array.isArray(grp.buckets)) {
       continue;
     }
-    const groupName = str(grp.name) ?? "";
-    const groupIs3p = /claude|gpt|\b3p\b/iu.test(groupName);
+    const groupFromName = resolveGroupFromName(
+      typeof grp.name === "string" ? grp.name : "",
+    );
     for (const rawBucket of grp.buckets) {
       const bucket = record(rawBucket);
       if (bucket === null) {
+        if (groupFromName !== null) {
+          groupAcc[groupFromName].touched = true;
+          groupAcc[groupFromName].hasIncompleteRows = true;
+        }
         continue;
       }
-      const hasFraction =
+      const normId = typeof bucket.id === "string" ? bucket.id.trim().normalize("NFC") : "";
+      const lowerId = normId.toLowerCase();
+      let bucketGroup: QuotaGroup | null;
+      if (
+        lowerId.startsWith("3p-") ||
+        lowerId.startsWith("claude-") ||
+        lowerId.startsWith("gpt-")
+      ) {
+        bucketGroup = "3p";
+      } else if (lowerId.startsWith("gemini-")) {
+        bucketGroup = "gemini";
+      } else {
+        bucketGroup = groupFromName;
+      }
+      if (bucketGroup === null) {
+        continue;
+      }
+
+      const acc = groupAcc[bucketGroup];
+      acc.touched = true;
+
+      let durationMs: number | null = null;
+      const rawWindow = bucket.window;
+      if (rawWindow !== undefined && rawWindow !== null) {
+        if (typeof rawWindow === "string" && rawWindow.trim().length > 0) {
+          durationMs = parseWindowDurationMs(rawWindow);
+        } else if (typeof rawWindow === "string") {
+          const suffix = SUFFIX_WINDOW_RE.exec(lowerId);
+          durationMs = suffix ? parseWindowDurationMs(suffix[1]) : null;
+        } else {
+          durationMs = null;
+        }
+      } else {
+        const suffix = SUFFIX_WINDOW_RE.exec(lowerId);
+        durationMs = suffix ? parseWindowDurationMs(suffix[1]) : null;
+      }
+
+      if (normId.length === 0 && durationMs === null) {
+        acc.hasIncompleteRows = true;
+        continue;
+      }
+
+      const bucketId = canonicalBucketId(normId, durationMs);
+      const resetStr =
+        typeof bucket.reset_time === "string" ? bucket.reset_time.trim() : "";
+      const parsedReset =
+        resetStr.length > 0 && ISO_8601_WITH_TZ_RE.test(resetStr)
+          ? Date.parse(resetStr)
+          : Number.NaN;
+      const hasFutureReset = Number.isFinite(parsedReset) && parsedReset > nowMs;
+      const resetAtMs = hasFutureReset ? parsedReset : null;
+
+      const fractionPresent =
+        Object.hasOwn(bucket, "remaining_fraction") &&
+        bucket.remaining_fraction !== undefined;
+      const amountPresent =
+        Object.hasOwn(bucket, "remaining_amount") &&
+        bucket.remaining_amount !== undefined;
+      const fractionValid =
+        fractionPresent &&
         typeof bucket.remaining_fraction === "number" &&
-        Number.isFinite(bucket.remaining_fraction);
-      const hasAmount =
+        Number.isFinite(bucket.remaining_fraction) &&
+        bucket.remaining_fraction >= 0 &&
+        bucket.remaining_fraction <= 1;
+      const amountValid =
+        amountPresent &&
         typeof bucket.remaining_amount === "number" &&
         Number.isFinite(bucket.remaining_amount);
+      const invalidNumeric =
+        (fractionPresent && !fractionValid) || (amountPresent && !amountValid);
       const disabled = bucket.disabled === true;
-      const parsedReset =
-        typeof bucket.reset_time === "string"
-          ? Date.parse(bucket.reset_time)
-          : Number.NaN;
-      const hasFutureReset =
-        Number.isFinite(parsedReset) && parsedReset > nowMs;
-      const bucketId = str(bucket.id) ?? "";
-      const hasIdentity = bucketId.length > 0 || str(bucket.window) !== null;
-      if (!hasFraction && !hasAmount && !disabled && !(hasIdentity && hasFutureReset)) {
-        continue;
-      }
-      sawAnyBucket = true;
-      const is3p =
-        bucketId.startsWith("3p-") ||
-        (!bucketId.startsWith("gemini-") && groupIs3p);
-      // printmode.bucketJSON uses `omitempty` on remaining_fraction /
-      // remaining_amount, so an exact 0 in Go omits the numeric key while
-      // keeping `id`/`window` + future `reset_time` (or `disabled: true`).
+      const hasWindowOrId =
+        normId.length > 0 || (typeof rawWindow === "string" && rawWindow.trim().length > 0);
+      const isOmitemptyExhausted =
+        !fractionPresent && !amountPresent && hasWindowOrId && hasFutureReset;
+
       const isExhausted =
         disabled ||
-        (hasFraction &&
-          (bucket.remaining_fraction as number) < MIN_USABLE_BUCKET_FRACTION) ||
-        (hasAmount && (bucket.remaining_amount as number) <= 0) ||
-        (!hasFraction && !hasAmount && hasFutureReset);
-      if (isExhausted) {
-        const resetMs = hasFutureReset
-          ? parsedReset
-          : nowMs + fallbackCooldownMs;
-        if (is3p) {
-          threePartyExhausted = true;
-          threePartyResetAtMs = Math.max(threePartyResetAtMs, resetMs);
-        } else {
-          geminiExhausted = true;
-          geminiResetAtMs = Math.max(geminiResetAtMs, resetMs);
+        (fractionValid && (bucket.remaining_fraction as number) < MIN_USABLE_BUCKET_FRACTION) ||
+        (amountValid && (bucket.remaining_amount as number) <= 0) ||
+        isOmitemptyExhausted;
+      const isUsable =
+        !isExhausted &&
+        !invalidNumeric &&
+        ((fractionValid && (bucket.remaining_fraction as number) >= MIN_USABLE_BUCKET_FRACTION) ||
+          (!fractionPresent && amountValid && (bucket.remaining_amount as number) > 0));
+
+      if (!isExhausted && !isUsable) {
+        acc.hasIncompleteRows = true;
+        acc.unconfirmedIds.add(bucketId);
+        continue;
+      }
+
+      sawAnyBucket = true;
+      let utilization: number | null;
+      if (fractionValid) {
+        utilization = 1 - (bucket.remaining_fraction as number);
+      } else if (isOmitemptyExhausted || (amountValid && (bucket.remaining_amount as number) <= 0)) {
+        utilization = 1;
+      } else {
+        utilization = null;
+      }
+
+      const rowConfirmed = isUsable || (isExhausted && resetAtMs !== null);
+      const existing = acc.buckets.get(bucketId);
+      if (existing === undefined) {
+        acc.buckets.set(bucketId, {
+          window: {
+            bucketId,
+            durationMs,
+            utilization,
+            resetAtMs,
+            exhausted: isExhausted,
+            observedAtMs: nowMs,
+          },
+          allRowsConfirmed: rowConfirmed && !acc.unconfirmedIds.has(bucketId),
+        });
+      } else {
+        const w = existing.window;
+        if (w.durationMs === null && durationMs !== null) {
+          w.durationMs = durationMs;
         }
+        if (utilization !== null) {
+          w.utilization =
+            w.utilization === null ? utilization : Math.max(w.utilization, utilization);
+        }
+        if (resetAtMs !== null) {
+          w.resetAtMs =
+            w.resetAtMs === null ? resetAtMs : Math.max(w.resetAtMs, resetAtMs);
+        }
+        w.exhausted = w.exhausted || isExhausted;
+        existing.allRowsConfirmed =
+          existing.allRowsConfirmed && rowConfirmed && !acc.unconfirmedIds.has(bucketId);
       }
     }
   }
+
   if (!sawAnyBucket) {
     return null;
   }
+
+  const groups: Partial<Record<QuotaGroup, UsageGroupObservation>> = {};
+  for (const g of ["gemini", "3p"] as const) {
+    const acc = groupAcc[g];
+    if (!acc.touched) continue;
+    const entries = [...acc.buckets.values()].sort((a, b) =>
+      compareUsageWindows(a.window, b.window),
+    );
+    const windows = entries.map((e) => e.window);
+    const exhaustedWindows = windows.filter((w) => w.exhausted);
+    let state: UsageGroupObservation["state"];
+    let exhaustedUntilMs: number | null = null;
+    if (exhaustedWindows.length > 0) {
+      state = "exhausted";
+      exhaustedUntilMs = Math.max(
+        ...exhaustedWindows.map((w) => w.resetAtMs ?? nowMs + fallbackCooldownMs),
+      );
+    } else if (windows.length > 0 && !acc.hasIncompleteRows) {
+      state = "usable";
+    } else {
+      state = "partial";
+    }
+    const confirmedBucketIds = entries
+      .filter((e) => e.allRowsConfirmed && !acc.unconfirmedIds.has(e.window.bucketId))
+      .map((e) => e.window.bucketId);
+    groups[g] = {
+      state,
+      windows,
+      exhaustedUntilMs,
+      confirmedBucketIds,
+      hasIncompleteRows: acc.hasIncompleteRows,
+    };
+  }
+
   return {
-    geminiResetAtMs: geminiExhausted ? geminiResetAtMs : 0,
-    threePartyResetAtMs: threePartyExhausted ? threePartyResetAtMs : 0,
+    geminiResetAtMs: groups.gemini?.exhaustedUntilMs ?? 0,
+    threePartyResetAtMs: groups["3p"]?.exhaustedUntilMs ?? 0,
+    groups,
   };
 }
