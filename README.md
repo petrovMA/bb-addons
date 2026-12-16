@@ -55,8 +55,12 @@ PATH and an authenticated `~/.gemini`.
 What it handles on its own (details in the plugin README):
 
 - **Account pool.** Several Google accounts, one agy HOME each; a thread is
-  pinned to the least-used free account, and on a quota limit the turn moves
-  to a free sibling with a compact handoff.
+  pinned to the least-used free account of the highest free priority tier
+  (lower tiers are reserve), and on a quota limit the turn moves to a free
+  sibling with a compact handoff. Accounts are enabled or disabled, ordered,
+  tiered and given an optional selection strategy and quota threshold from
+  the **Antigravity Account Pool** settings section or
+  `bb provider-agy-pool` ([spec](docs/specs/provider-agy-account-pool.md)).
 - **Accounts Google refuses.** Google account verification (`VALIDATION_REQUIRED`
   / "Verify your account to continue") and Terms of Service bans
   (`tos-disabled`) park the account permanently until manual unpark; location
@@ -65,8 +69,9 @@ What it handles on its own (details in the plugin README):
   minutes, so a network fault cannot park the whole pool.
 - **Model-aware account selection.** Each account has its own model catalog
   (`accounts-models.json`) polled via `agy models`; turns pick only among
-  accounts supporting the model family; senior-tier plans enter via lower
-  `priority` to serve exclusive models directly and common models only as reserve.
+  accounts supporting the model family; senior-tier plans enter via a lower
+  tier (`bb provider-agy-pool account tier`) to serve exclusive models directly
+  and common models only as reserve.
 - **Transient failures are retried by bb itself.** Google's own 5xx errors
   and a frozen agy (stall-kill with no tool running) reach bb tagged so its
   builtin `provider-retry` re-runs the turn (about 1 minute, doubling, up to

@@ -129,6 +129,18 @@ provider is configured and not only here.
 | `harness-errors.mjs`, `fake-agy-errors.mjs` | the error-surfacing suite: failed tool steps, stderr banners, turn-less rejects, the stale quota-residue replay, the immediate reject whose exit 1 must not add a raw banner, the native `provider/rateLimits/updated` blocked→allowed snapshot, and live named `tool` items with settle progress |
 | `harness-installs.mjs`, `harness-installs-commands.mjs` | the parallel-installs suites: strict per-install binary routing, live registry edits, `--rebind` under a running pool; the commands suite drives add-account/import staging, refusals and binding-write retries through `AGY_FAKE_CHECKPOINT_DIR` stop points |
 | `harness-quota-reconcile.mjs` | regression suite for live `agy -p /usage` quota cooldown reconciliation after subscription upgrade/renewal, sticky-owner preservation on `thread/resume`, and independent Gemini vs 3P (`claude-*`/`gpt-*`) bucket cooldowns |
+| `src/pool-files.ts` | pool file primitives: canonical `bridge-data`, the SQLite lock (`accounts-state.lock.sqlite`), atomic JSON writes, label validation |
+| `src/pool-state.ts` | the v2 store: v1 → v2 migration, tier/position/enable, overlay field versions, administrative mutations, spawn and send admission gates |
+| `src/pool-routing.ts` | quota groups, `effectiveGroup` of a refusal, selection (`lru` default and the optional strategies, tiers, threshold layers), `accounts-routing.json` cursors and stats |
+| `src/pool-usage.ts` | `/usage` parser, lazy and manual quota probes, `accounts-usage.json` snapshot and refresh jobs |
+| `src/pool-contracts.ts`, `src/pool-ops.ts`, `src/rpc.ts`, `src/cli.ts` | `agy-pool.v1.*` RPC contracts, host-side operations, server RPC dispatcher and the `bb provider-agy-pool` CLI |
+| `src/AgyAccountPoolSection.tsx` | the **Antigravity Account Pool** settings section |
+| `harness-state-v2.mjs`, `harness-state-v2-locks.mjs` | v2 store: migration, tier/position independence, cooldown fields, administration, cross-process locking |
+| `harness-pool-routing.mjs` | selection: `lru` against the old `pickAccount`, tiers and reserve, threshold layers, the optional strategies |
+| `harness-usage-parser.mjs`, `harness-usage-probe.mjs` | `/usage` parsing, probe reservation, snapshot bindings and refresh |
+| `harness-admission.mjs` | launch and send admission on a disabled account: ACP shim barriers, stream-json, `agy models` and `/usage` gates |
+| `harness-acp-sessions.mjs`, `harness-stream-json-sessions.mjs` | session behaviour of both transports: per-group rate-limit blocks, rotation, disabled owners, FIFO preservation |
+| `harness-rpc-cli-ui.mjs` | RPC host entry, the CLI and the settings section against fixture hosts |
 
 ## agy's stream-json dialect (confirmed against agy 1.1.19)
 
@@ -447,19 +459,19 @@ not block Gemini on the same account and vice versa, and:
   `[quota-rotation-handoff]`), and the session stays on the new account;
 - **the whole pool is burnt** — the turn re-runs when the earliest window
   within the highest priority tier present reopens (or the burnt
-  account's own window, if that is sooner); `priority: 0` accounts are
+  account's own window, if that is sooner); disabled accounts are
   ignored — see "Account priority and pool tiers" (the quota auto-retry
   bounds below apply); the conversation resumes.
 
 #### Account priority and pool tiers
 
-Account selection order in the pool is governed by a numeric priority — layered on top of LRU:
+Account selection order in the pool is governed by a numeric priority tier — layered on top of LRU. This is the default strategy `lru` of the pool (see "Account pool v2" below), and it picks exactly what the pool picked before the v2 store:
 
-- **`accounts[label].priority` in `accounts-state.json`**: integer `≥ 0`. Missing, non-number, fractional, or `< 0` defaults to `10`. The field is **shared-owned**: it lives only in `accounts-state.json`, is set by operators on the owner instance (atomic write), and syncs to satellites via the keeper sync; `accounts-overlay.json` never carries it and local merges do not touch it. When `saveLedger` writes the shared file, `priority` comes from the on-disk record for labels present there — an operator edit or deletion is never clobbered by a stale in-memory ledger; for labels absent on disk the in-memory value is written.
-- **`priority: 0`**: the account is **never** picked for new sessions or rotations (excluded from candidate selection without setting cooldowns or parking). Existing pinned conversations, `thread/resume` on the owner account, and manual operator returns (editing `accounts-state.json`) keep working as before — only NEW account selection is affected.
-- **Tier selection (`pickAccount`)**: candidates (`≠ excludeLabel` and `priority > 0`) are grouped into priority tiers. The pool selects the LRU account (least recently used by `lastUsedMs`, tie-break by `label`) from the **highest available tier** (`cooldownUntilMs ≤ now`). Lower priority tiers act as reserve classes: they only take turns when all accounts in higher tiers are cooling down.
-- **Whole pool cooling fallback**: when all candidates across all tiers are cooling down, the fallback ("window opens earliest") is evaluated strictly within the **highest present tier** (not across the entire pool); `priority: 0` accounts are excluded.
-- **Pool-less fallback**: if all pool accounts have `priority: 0` (or the pool is empty), `pickAccount` returns `null` and the session is not pinned to a pool account — like an empty pool it runs through the cliproxy relay if configured, or in direct mode on the machine's default credential.
+- **`accounts[label].priority` in `accounts-state.json`** is the account's **tier**: an integer `≥ 1`, higher first. In an old (v1) file a missing, non-number, fractional, or `< 0` value means `10`; the v2 migration stores that default explicitly. The field is **shared-owned**: it lives only in `accounts-state.json`, is changed on the owner instance, and syncs to satellites via the keeper sync; `accounts-overlay.json` never carries it and local merges do not touch it. After the migration change it with `bb provider-agy-pool account tier <label> <tier>` (or the tier field in the settings section) instead of editing the JSON.
+- **`priority: 0` now means `enabled: false`.** A v1 account with `priority: 0` migrates once to `enabled: false` and gets the default tier `10`; it is still never picked, but status and settings show it as **Disabled** instead of losing it silently. Turn it back on with `account enable <label>` — it returns to its old position and tier. In v2 a tier of `0` is rejected (`account tier` answers `INVALID_ARGUMENT` and points to `account disable`): disabling is `enabled` only. A conversation pinned to a disabled account moves to a free enabled sibling on its next turn (`contextLost: true`) or ends with `AGY_ACCOUNT_DISABLED` when there is none; an open turn finishes.
+- **Tier selection**: enabled, unparked candidates (`≠ excludeLabel`) are grouped into tiers. The pool selects the LRU account (least recently used by the account-wide `lastUsedMs`) from the **highest available tier** (free for the quota group of the model). Ties go to the lower position, then the binary label order. Lower tiers act as reserve classes: they only take turns when all accounts in higher tiers are cooling down for that group. The same tier rule applies to every strategy, and the `switchThreshold` layers never move a pick into a lower tier.
+- **Whole pool cooling fallback**: when all candidates across all tiers are cooling down, the fallback ("window opens earliest") is evaluated strictly within the **highest present tier** (not across the entire pool); disabled accounts are excluded.
+- **Pool-less fallback**: if every pool account is disabled (or the pool is empty), no account is picked and an unpinned session runs like an empty pool: through the cliproxy relay if configured, or in direct mode on the machine's default credential.
 - **Backward compatibility**: a pool with no `priority` fields defaults every account to tier 10, preserving pure LRU selection.
 
 #### Model-aware account selection (`accounts-models.json`)
@@ -478,7 +490,7 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   hours — but a stale record stays valid for selection until a successful
   poll replaces it; a failed or empty poll never erases it and re-polls a
   label at most once every 30 minutes (`agy models` does not respawn on
-  every turn). Never polled: `priority: 0` accounts, parked accounts (any
+  every turn). Never polled: disabled accounts (formerly `priority: 0`), parked accounts (any
   `parkedReason`), and accounts cooling down past the record's TTL.
 - **Selection rule**: for a specialized family the pick is restricted to
   accounts whose catalog advertises it. Common models take the ordinary
@@ -490,8 +502,8 @@ pick (spec §2.3, ADR-0030; ACP transport only).
   record count as candidates of last resort: they fill in only when no
   known supporter is free, so a cold pool behaves exactly like before
   revision 10.
-- **Merged discovery**: `model/list` answers the union of all non-zero
-  priority, non-parked catalogs, each raw entry expanded into effort
+- **Merged discovery**: `model/list` answers the union of all enabled,
+  non-parked catalogs, each raw entry expanded into effort
   variants as before.
 - **Honest refusal**: asking for a family no account offers fails the
   `thread/start` with `model <id> is not offered by any pool account` —
@@ -672,8 +684,8 @@ into the account's own home, nothing else touches the credential:
    account takes traffic. After a check, unpark by hand: delete
    `parkedReason` (and the far-future `cooldownUntilMs`) from its entry in
    `accounts-state.json`.
-3. A higher plan (more models, scarcer quota) gets a priority **below** the
-   default 10 — e.g. `"priority": 5` — so shared models stay on the regular
+3. A higher plan (more models, scarcer quota) gets a tier **below** the
+   default 10 — e.g. `bb provider-agy-pool account tier <label> 5` — so shared models stay on the regular
    accounts and only its own models (Argon, Carbon, …) go to it. Its
    catalog is picked up by the next `agy models` probe; until then the
    merged model list may still be the old cached one (see the
@@ -682,6 +694,161 @@ into the account's own home, nothing else touches the credential:
 Importing tokens from third-party tools (`scripts/import-accounts.mjs`)
 keeps working, but a native sign-in is the safer path: the credential is
 then only ever used by Google's own binary.
+
+#### Account pool v2: position, enable, strategies, threshold, CLI and settings
+
+The pool keeps its tiers (above) and adds an explicit position, an enable
+switch, selectable strategies, a proactive `switchThreshold` and a CLI plus a
+settings section. The normative text is
+[the account pool spec](../../docs/specs/provider-agy-account-pool.md); this is
+the operator view.
+
+**What changes on upgrade.**
+
+- **Selection stays the same.** The default strategy is `lru`: the highest
+  free tier, inside it the account used least recently. Existing pools pick
+  the same accounts as before.
+- **The v1 → v2 migration is automatic** and happens on the owner machine on
+  the first change of the pool settings — the `bb provider-agy-pool` CLI, the
+  `agy-pool.v1.*` RPC or the settings section (enable, disable, move, tier,
+  reorder, config set, unpark, clear-cooldown). Until then
+  `accounts-state.json` stays in the previous format: bridge saves after a
+  turn and the account scripts keep writing v1, readers migrate it in memory,
+  and rolling back to the previous version needs no copy. Legacy shared
+  `conversations` stay in the shared copy across the transition. Nothing has
+  to be run.
+- **Tiers are kept** as they are; a missing or invalid value means `10`.
+  `priority: 0` becomes `enabled: false` with tier `10` (see above).
+- **A position `1..N` appears.** The initial order repeats the old queue:
+  tier descending, then least recently used, then label. Under `lru` the
+  position only affects display and full ties.
+- Install bindings, conversation pins, per-group cooldowns, parking and use
+  stamps are kept. Strategy and threshold get their defaults (`lru`, `0.98`).
+- **Rollback**: before the first settings change the file is still v1, so the
+  previous version runs on it as is. After it, an older plugin cannot write v2
+  and drops the new fields: keep a copy of the v1 `accounts-state.json` taken
+  before the first settings change; to roll back, stop the writers and restore
+  the copy.
+- A **satellite** (`pool-satellite`) receives v2 from the owner through the
+  keeper sync and never migrates on its own.
+
+**Tier, position, enable.**
+
+- **Tier** (`priority`, integer `≥ 1`, higher first): lower tiers are reserve
+  and get a new thread only when every account of a higher tier is cooling
+  for the model's quota group. The rule is the same for every strategy.
+- **Position** `1..N` (`1` is first): the order for `stay`, `first`,
+  `expiring-first`, the row order and the final tie-break. Tier and position
+  are independent: moving never changes a tier, changing a tier never moves.
+- **Enable** is independent of both: a disabled account keeps its position
+  and tier and comes back to the same place.
+- **Quota groups**: selection runs separately for `gemini` (Gemini and other
+  native models) and `3p` (Claude and GPT). An exhausted Claude quota does not
+  keep the same account from serving Gemini.
+
+**Strategies** work inside the selected tier:
+
+| strategy | picks | good for |
+| --- | --- | --- |
+| `lru` (default) | the account used least recently (account-wide stamp); with `/usage` data, accounts below the threshold first | the pre-v2 behaviour, even rotation |
+| `stay` | keeps the group's current account while it is free and in the best quota layer, else the next by position (wrapping) | warm prompt cache, spending accounts one by one |
+| `first` | always the first free account by position | an explicit preference queue inside a tier |
+| `spread` | fewest turns of the group in the last 60 minutes, then most remaining quota per hour to reset, then least recent use of the group | spreading quota by actual load |
+| `expiring-first` | the account whose longest window resets soonest | not losing weekly leftovers before a reset |
+
+**`switchThreshold`.** The bridge lazily (only when it picks an account, at
+most once every 15 minutes per account) runs `agy --output-format json -p
+/usage` and keeps the 5h/7d window percentages per group in
+`accounts-usage.json`. When a new thread is routed, the accounts of the
+highest free tier are layered: below the threshold → unknown → at or above
+it. An account above the threshold yields a new thread to a same-tier
+sibling with headroom before any 429. If every free account of the tier is
+above the threshold, they keep working and the lower tier stays reserve. The
+threshold is a fraction `0..1` (default `0.98`); `1` triggers only at 100 %
+and explicit exhaustion. `AGY_QUOTA_PROBE=0` stops all `/usage` polling, and
+selection becomes plain LRU by tier. Cooldowns after a 429 stay hard limits
+and are shortened by `/usage` only when every held window is confirmed.
+
+**CLI** — `bb provider-agy-pool` (the built-in Account Pooler owns `bb pool`):
+
+```sh
+bb provider-agy-pool status [--host <id>] [--json]
+bb provider-agy-pool account list [--host <id>] [--json]
+bb provider-agy-pool account enable <label>
+bb provider-agy-pool account disable <label>
+bb provider-agy-pool account move <label> <position>
+bb provider-agy-pool account tier <label> <tier>
+bb provider-agy-pool account reorder <label1> <label2> ...
+bb provider-agy-pool account unpark <label>
+bb provider-agy-pool account clear-cooldown <label> [--group gemini|3p|all]
+bb provider-agy-pool refresh [label]
+bb provider-agy-pool config [get]
+bb provider-agy-pool config set <accountSelection|switchThreshold> <value>
+```
+
+- `--host <id>` is needed when several machines are connected; `--json`
+  prints one `Result<T>` object (`{ok: true, value}` or `{ok: false, error}`).
+- `move` and `reorder` change positions only, `tier` changes the tier only.
+  Tier `0` is rejected: use `disable`.
+- `reorder` takes the full permutation of the visible accounts, disabled
+  ones included. Pass a label that starts with `-` after `--`.
+- `refresh` polls `/usage` for one or all labels, waits up to 25 seconds and
+  prints progress; the job keeps running after the command exits.
+- Exit codes: `0` success, `1` runtime error or a `refresh` without any useful
+  update, `2` invalid arguments.
+- `status` shows the machine role, strategy, threshold, accounts by position
+  with their tiers, and the last quota windows.
+
+Typical recipes: make an expensive account a reserve —
+`account tier <label> 5` while the others stay at `10`; put an account first in
+the queue — `account move <label> 1` with strategy `first` or `stay`;
+temporarily switch an account off — `account disable <label>`; return to the
+pre-v2 behaviour — `config set accountSelection lru`.
+
+**Settings section** — Settings → **Antigravity Account Pool**
+(`agy-account-pool`): machine selector, strategy, threshold with Save and
+`Refresh usage` on top; each row has the label, an Enabled switch, the
+position with ↑/↓, a tier field with Save, statuses (Disabled, Parked,
+Unavailable, Active, `Cooling (Gemini)` and `Cooling (Claude)` with the
+deadline), both groups' quota windows and `Refresh`, `Clear cooldown`,
+`Unpark`. The section re-reads the cached status every 15 seconds, so CLI
+edits show up without a reload; on a concurrent edit (`STALE_REVISION`) it
+shows the current value and lets you retry.
+
+**Owner and satellite.** Position, tier, enable, strategy, threshold,
+`unpark` and `clear-cooldown` change only on the pool owner; on a
+`pool-satellite` they answer `READ_ONLY`. A satellite shows the owner's
+positions and tiers (accounts without a local HOME are marked Unavailable)
+and can refresh its locally available accounts. An account that exists only
+on the satellite keeps working there as before: it takes part in selection
+with the default tier and is listed after the owner's accounts, marked
+`local only` in the CLI and `Local only` in the settings section. The same
+applies to an account whose directory is left only on the satellite while
+the owner dropped it (an archived record): its enable switch and tier come
+from the shared file. To manage such an account (tier, position, enable),
+add it on the owner with `add-account` or `import-accounts`; on the
+satellite these commands answer `READ_ONLY` with that hint.
+
+**Runtime requirement.** Pool writes are serialized by a SQLite lock
+(`accounts-state.lock.sqlite` in `bridge-data`, built-in `node:sqlite`). The
+bridge runtime, the ACP shim and `scripts/*.mjs` need a Node with
+`node:sqlite` available without a flag — `engines.node` is `>=22.13.0`.
+Without it pool operations fail; there is no unlocked fallback. `bridge-data`
+must be on a local filesystem with working locks.
+
+**Adding an account** works as before — `scripts/add-account.mjs --label
+<label> [--install <name>]` or `scripts/import-accounts.mjs`. A new account is
+enabled, gets tier `10` and the last position; then `account move` or
+`account tier` place it. The scripts write under the same lock, so they can
+run while the bridge is up.
+
+**External readers** of `accounts-state.json` (quota indicators of other
+plugins) still see the `accounts` object by label and the numeric
+`cooldownUntilMs`, `lastUsedMs` and `priority` (the tier). Until the first
+change of the pool settings the file stays in the old format, `priority: 0`
+included. From that change on `priority: 0` no longer appears — disabling
+lives in `enabled`, which such readers ignore, so their queue is
+informational and may list disabled accounts.
 
 #### Parallel installs: several agy binaries, one pool
 

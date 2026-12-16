@@ -67,6 +67,26 @@ const check = (name, ok, detail = "") => {
   check("third-party/candidate-full", isAgentMarkerCandidate(thirdParty) === true);
   check("third-party/prose-not-quota", isAgentQuotaMessage("Third-party quota reached on rattle, switching") === false);
   check("third-party/diverged-not-candidate", isAgentMarkerCandidate("⚠ Third party") === false);
+
+  // agy 1.5.30: "⚠ 5-hour third-party usage limit reached…" and the other
+  // [window] [scope] <kind> wordings the generated patterns cover.
+  const usageLimit = "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h15m11s.";
+  check("usage-limit/full-message-is-quota", isAgentQuotaMessage(usageLimit) === true);
+  check("usage-limit/candidate-full", isAgentMarkerCandidate(usageLimit) === true);
+  check("usage-limit/prefix-number", AGENT_QUOTA_PREFIX_PATTERN.test("⚠ 5") === true);
+  check("usage-limit/prefix-held", AGENT_QUOTA_PREFIX_PATTERN.test("⚠ 5-hour third-pa") === true);
+  check("usage-limit/prefix-full", AGENT_QUOTA_PREFIX_PATTERN.test("⚠ 5-hour third-party usage limit reached") === true);
+  check("usage-limit/weekly", isAgentQuotaMessage("⚠ Weekly usage limit reached. Resets in 101h2m3s.") === true);
+  check("usage-limit/24-hour-gemini", isAgentQuotaMessage("⚠ 24-hour usage limit reached. Resets in 3h.") === true);
+  check("usage-limit/quota-exceeded", isAgentQuotaMessage("⚠ Daily quota exceeded. Resets in 2h.") === true);
+  check("usage-limit/old-wordings-kept",
+    isAgentQuotaMessage("⚠ Individual quota reached. Resets in 1h.") &&
+      isAgentQuotaMessage("⚠ Third-party quota reached. Resets in 1h."));
+  check("usage-limit/prose-not-quota", isAgentQuotaMessage("The 5-hour third-party usage limit reached its cap yesterday") === false);
+  check("usage-limit/no-marker-not-quota", isAgentQuotaMessage("5-hour third-party usage limit reached. Resets in 1h.") === false);
+  check("usage-limit/multiline-not-quota", isAgentQuotaMessage("⚠ 5-hour usage limit reached\nand more text") === false);
+  check("usage-limit/diverged-window", isAgentMarkerCandidate("⚠ 5-hour window") === false);
+  check("usage-limit/diverged-word", AGENT_QUOTA_PREFIX_PATTERN.test("⚠ Weekly report") === false);
 }
 
 // ============================================================================

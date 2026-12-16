@@ -82,9 +82,13 @@ function makeFakeBin(dir) {
 }
 
 function spawnJsonRpc(cmd, args, env) {
+  const effectiveEnv =
+    args?.[0] === shimScript && env?.AGY_SHIM_ADMISSION_MODE === undefined
+      ? { AGY_SHIM_ADMISSION_MODE: "direct", ...env }
+      : env;
   const proc = spawn(cmd, args, {
     stdio: ["pipe", "pipe", "pipe"],
-    env,
+    env: effectiveEnv,
   });
   const received = [];
   let stderr = "";
@@ -595,7 +599,7 @@ async function createWrapperEnv(tag, extraEnv = {}) {
     AGY_PATH: bin,
     AGY_CLIPROXY: "0",
     AGY_FAKE_TRANSCRIPT: transcript,
-    AGY_FAKE_RECORD_ENV: "AGY_SHIM_SET_MODE",
+    AGY_FAKE_RECORD_ENV: "AGY_SHIM_SET_MODE,AGY_SHIM_ADMISSION_MODE,AGY_SHIM_SESSION_SECRET,AGY_SHIM_REAL_BIN,AGY_SHIM_EVENTS,AGY_SHIM_CONTROL,AGY_SHIM_THREAD_ID,AGY_SHIM_NONCE,AGY_SHIM_ADMISSION_DATA_DIR,AGY_SHIM_ADMISSION_LABEL,AGY_SHIM_ADMISSION_ENABLED_EPOCH,AGY_SHIM_ADMISSION_INSTALL",
     AGY_FAKE_CONTROL: fakeControl,
     AGY_FAKE_LEGACY_MODES: "0",
     AGY_FAKE_OMIT_MODES: "0",
@@ -855,8 +859,14 @@ async function createWrapperEnv(tag, extraEnv = {}) {
   const sm = tx.filter((l) => l.method === "session/set_mode");
   const evs = w.events().filter((e) => e.t === "set-mode-result");
   const newReq = tx.find((l) => l.method === "session/new");
+  const hasAnyShimEnv = Object.entries(newReq?.__env ?? {}).some(
+    ([k, v]) => k.startsWith("AGY_SHIM_") && v !== null && v !== undefined,
+  );
   const ok =
-    newReq?.__env?.AGY_SHIM_SET_MODE === "full" &&
+    !hasAnyShimEnv &&
+    Array.isArray(newReq?.__argv) &&
+    newReq.__argv.includes("--dangerously-skip-permissions") &&
+    newReq !== undefined &&
     sm.length === 0 &&
     evs.length === 0 &&
     !w.logText().includes("session/set_mode failed") &&
@@ -864,7 +874,7 @@ async function createWrapperEnv(tag, extraEnv = {}) {
   check(
     "modes/modern-full-skip-flag-noop",
     ok,
-    `env=${newReq?.__env?.AGY_SHIM_SET_MODE} sm=${sm.length} evs=${evs.length}`,
+    `hasAnyShimEnv=${hasAnyShimEnv} argv=${JSON.stringify(newReq?.__argv)} sm=${sm.length} evs=${evs.length}`,
   );
   await w.cleanup();
 }
@@ -1176,10 +1186,12 @@ async function createWrapperEnv(tag, extraEnv = {}) {
   const txAfter2 = w.tx().slice(txMark2);
   const respawnReq2 = txAfter2.find((l) => l.method === "session/load" || l.method === "session/new");
   const setMode2 = txAfter2.find((l) => l.method === "session/set_mode" && l.params?.modeId === "accept-edits");
-  const envMode2 = respawnReq2?.__env?.AGY_SHIM_SET_MODE;
+  const hasShim2 = Object.entries(respawnReq2?.__env ?? {}).some(
+    ([k, v]) => k.startsWith("AGY_SHIM_") && v !== null && v !== undefined,
+  );
 
-  // Turn 3 switches accept-edits -> full: reconcile respawns shim with AGY_SHIM_SET_MODE="full"
-  // and --dangerously-skip-permissions, so no set_mode("yolo") is sent.
+  // Turn 3 switches accept-edits -> full: reconcile respawns shim with
+  // --dangerously-skip-permissions, so no set_mode("yolo") is sent.
   const txMark3 = w.tx().length;
   w.send({
     jsonrpc: "2.0",
@@ -1197,7 +1209,9 @@ async function createWrapperEnv(tag, extraEnv = {}) {
   const txAfter3 = w.tx().slice(txMark3);
   const respawnReq3 = txAfter3.find((l) => l.method === "session/load" || l.method === "session/new");
   const setMode3 = txAfter3.filter((l) => l.method === "session/set_mode");
-  const envMode3 = respawnReq3?.__env?.AGY_SHIM_SET_MODE;
+  const hasShim3 = Object.entries(respawnReq3?.__env ?? {}).some(
+    ([k, v]) => k.startsWith("AGY_SHIM_") && v !== null && v !== undefined,
+  );
 
   // Turn 4 switches full -> accept-edits with non-empty envVars (real BB thread shape)
   const txMark4 = w.tx().length;
@@ -1217,22 +1231,30 @@ async function createWrapperEnv(tag, extraEnv = {}) {
   const txAfter4 = w.tx().slice(txMark4);
   const respawnReq4 = txAfter4.find((l) => l.method === "session/load" || l.method === "session/new");
   const setMode4 = txAfter4.find((l) => l.method === "session/set_mode" && l.params?.modeId === "accept-edits");
-  const envMode4 = respawnReq4?.__env?.AGY_SHIM_SET_MODE;
+  const hasShim4 = Object.entries(respawnReq4?.__env ?? {}).some(
+    ([k, v]) => k.startsWith("AGY_SHIM_") && v !== null && v !== undefined,
+  );
 
   const log = w.logText();
   const ok =
-    envMode2 === "accept-edits" &&
+    !hasShim2 &&
+    Array.isArray(respawnReq2?.__argv) &&
+    !respawnReq2.__argv.includes("--dangerously-skip-permissions") &&
     setMode2 !== undefined &&
-    envMode3 === "full" &&
+    !hasShim3 &&
+    Array.isArray(respawnReq3?.__argv) &&
+    respawnReq3.__argv.includes("--dangerously-skip-permissions") &&
     setMode3.length === 0 &&
-    envMode4 === "accept-edits" &&
+    !hasShim4 &&
+    Array.isArray(respawnReq4?.__argv) &&
+    !respawnReq4.__argv.includes("--dangerously-skip-permissions") &&
     setMode4 !== undefined &&
     !log.includes("reason=rpc-error") &&
     !log.includes("Unknown mode");
   check(
     "modes/rewrite-options-syncs-launch-env-and-reconcile",
     ok,
-    `env2=${envMode2} setMode2=${setMode2?.params?.modeId} env3=${envMode3} sm3=${setMode3.length} env4=${envMode4} setMode4=${setMode4?.params?.modeId}`,
+    `hasShim=${hasShim2}/${hasShim3}/${hasShim4} argv=${JSON.stringify(respawnReq2?.__argv)}/${JSON.stringify(respawnReq3?.__argv)}/${JSON.stringify(respawnReq4?.__argv)} setMode2=${setMode2?.params?.modeId} sm3=${setMode3.length} setMode4=${setMode4?.params?.modeId}`,
   );
   await w.cleanup();
 }

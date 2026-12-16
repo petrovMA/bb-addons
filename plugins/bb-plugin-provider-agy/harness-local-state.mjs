@@ -937,6 +937,27 @@ check(
 // Part A.2 — Account pool priority (§2.2).
 // ===========================================================================
 
+// Every tier scenario also runs through the v2 selector (pickPoolAccount)
+// under the default strategy `lru`, which must pick the same label as the old
+// pickAccount (account pool spec §3.4, §5). The fixture files are copied into
+// a fresh directory that has real homes for exactly `labels`; a v1 file is
+// migrated in memory only.
+const { pickPoolAccount } = await import(new URL("./src/pool-routing.ts", import.meta.url).href);
+const lruPick = (fromDir, labels) => {
+  const d = trackedMkdtemp(join(tmpdir(), "agy-priority-lru-v2-"));
+  for (const file of ["accounts-state.json", "accounts-overlay.json"]) {
+    if (existsSync(join(fromDir, file))) writeFileSync(join(d, file), readFileSync(join(fromDir, file)));
+  }
+  for (const label of labels) {
+    const cli = join(d, "accounts", label, ".gemini", "antigravity-cli");
+    mkdirSync(cli, { recursive: true });
+    writeFileSync(join(cli, "antigravity-oauth-token"), "fake");
+  }
+  const res = pickPoolAccount(d);
+  if (res.config.accountSelection !== "lru") return `strategy:${res.config.accountSelection}`;
+  return res.picked?.label ?? res.waitCandidate?.label ?? null;
+};
+
 // A31: highest priority tier is picked first among available accounts
 {
   const dir = trackedMkdtemp(join(tmpdir(), "agy-priority-highest-"));
@@ -952,10 +973,11 @@ check(
     { label: "high", home: join(dir, "accounts", "high"), proxy: null },
   ];
   const picked = pickAccount(l, homes);
+  const lru = lruPick(dir, ["low", "high"]);
   check(
     "priority/highest-tier-picked-first",
-    picked?.label === "high",
-    `picked: ${picked?.label}`,
+    picked?.label === "high" && lru === "high",
+    `picked: ${picked?.label}, lru: ${lru}`,
   );
 }
 
@@ -976,14 +998,17 @@ check(
     { label: "a3", home: join(dir, "accounts", "a3"), proxy: null },
   ];
   const picked1 = pickAccount(l, homes);
+  const lru1 = lruPick(dir, ["a1", "a2", "a3"]);
   // a2 has lowest lastUsedMs (200 vs 500)
   markAccountUse(l, "a2");
   // now a1 and a3 both have 500, label tie-break chooses a1
   const picked2 = pickAccount(l, homes);
+  saveLedger(dir, l);
+  const lru2 = lruPick(dir, ["a1", "a2", "a3"]);
   check(
     "priority/equal-priority-lru-and-tiebreak",
-    picked1?.label === "a2" && picked2?.label === "a1",
-    `picked1: ${picked1?.label}, picked2: ${picked2?.label}`,
+    picked1?.label === "a2" && picked2?.label === "a1" && lru1 === "a2" && lru2 === "a1",
+    `picked1: ${picked1?.label}, picked2: ${picked2?.label}, lru1: ${lru1}, lru2: ${lru2}`,
   );
 }
 
@@ -1002,10 +1027,11 @@ check(
     { label: "low", home: join(dir, "accounts", "low"), proxy: null },
   ];
   const picked = pickAccount(l, homes);
+  const lru = lruPick(dir, ["high", "low"]);
   check(
     "priority/cooled-higher-tier-yields-to-lower",
-    picked?.label === "low",
-    `picked: ${picked?.label}`,
+    picked?.label === "low" && lru === "low",
+    `picked: ${picked?.label}, lru: ${lru}`,
   );
 }
 
@@ -1025,9 +1051,11 @@ check(
   ];
   // p0 is free, but priority 0 is NEVER picked; fallback picks coolingHigh whose window opens in tier 20
   const picked1 = pickAccount(l, homes);
+  const lru1 = lruPick(dir, ["p0", "coolingHigh"]);
 
   // If only priority 0 accounts exist, pickAccount returns null honestly
   const pickedNull = pickAccount(l, [{ label: "p0", home: join(dir, "accounts", "p0"), proxy: null }]);
+  const lruNull = lruPick(dir, ["p0"]);
 
   // Even when all accounts are cooling down, priority 0 is not picked in fallback
   writeJson(join(dir, "accounts-state.json"), {
@@ -1041,11 +1069,14 @@ check(
     { label: "p0", home: join(dir, "accounts", "p0"), proxy: null },
     { label: "coolingLow", home: join(dir, "accounts", "coolingLow"), proxy: null },
   ]);
+  const lruFallback = lruPick(dir, ["p0", "coolingLow"]);
 
   check(
     "priority/zero-never-picked-and-not-in-fallback",
-    picked1?.label === "coolingHigh" && pickedNull === null && pickedFallback?.label === "coolingLow",
-    `picked1: ${picked1?.label}, pickedNull: ${pickedNull}, fallback: ${pickedFallback?.label}`,
+    picked1?.label === "coolingHigh" && pickedNull === null && pickedFallback?.label === "coolingLow" &&
+      lru1 === "coolingHigh" && lruNull === null && lruFallback === "coolingLow",
+    `picked1: ${picked1?.label}, pickedNull: ${pickedNull}, fallback: ${pickedFallback?.label}, ` +
+      `lru: ${lru1}/${lruNull}/${lruFallback}`,
   );
 }
 
@@ -1074,10 +1105,13 @@ check(
   // among the defaults (10), LRU applies
   const defaultsOnly = homes.filter((h) => h.label !== "high");
   const picked2 = pickAccount(l, defaultsOnly);
+  const lru1 = lruPick(dir, homes.map((h) => h.label));
+  const lru2 = lruPick(dir, defaultsOnly.map((h) => h.label));
   check(
     "priority/invalid-or-missing-defaults-to-10",
-    picked1?.label === "high" && ["missing", "negative", "nonInt", "str"].includes(picked2?.label ?? ""),
-    `picked1: ${picked1?.label}, picked2: ${picked2?.label}`,
+    picked1?.label === "high" && ["missing", "negative", "nonInt", "str"].includes(picked2?.label ?? "") &&
+      lru1 === "high" && lru2 === picked2?.label,
+    `picked1: ${picked1?.label}, picked2: ${picked2?.label}, lru1: ${lru1}, lru2: ${lru2}`,
   );
 }
 

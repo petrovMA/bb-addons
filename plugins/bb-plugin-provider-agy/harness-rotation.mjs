@@ -2200,6 +2200,52 @@ await sleep(100);
     acpControl.modeByLabel = {};
     writeAcpControl();
   }
+  // agy 1.5.30 words the Claude/GPT 5-hour window as "⚠ 5-hour third-party
+  // usage limit reached…": the same refusal, so the same 3P-only cooldown
+  // (to the stated 4h15m11s) and the same move to a sibling.
+  {
+    const fam3p = "claude-test-model";
+    writeAcpModels({
+      m1: freshRecord([fam3p]), m2: freshRecord([fam3p]),
+      m3: freshRecord([fam3p]), m4: freshRecord([fam3p]),
+    });
+    const savedModelsByLabel = acpControl.modelsByLabel;
+    acpControl.modelsByLabel = {
+      m1: [[fam3p]], m2: [[fam3p]], m3: [[fam3p]], m4: [[fam3p]],
+    };
+    acpControl.modeByLabel = { m1: "quota-text-3p-5h" };
+    writeAcpControl();
+    writeAcpLedger({ accounts: {
+      m1: { cooldownUntilMs: 0, lastUsedMs: 0, lastError: null, priority: 10 },
+      m2: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m3: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+      m4: { cooldownUntilMs: 0, lastUsedMs: 1_700_000_000_000, lastError: null, priority: 10 },
+    } });
+    const news5h = newsSnapshot();
+    const log5hOffset = readFileSync(join(acpData, "acp-wrapper.log"), "utf8").length;
+    await startModel("t-quota-3p-5h", fam3p);
+    await turnModel("t-quota-3p-5h", "burn the claude 5-hour window", fam3p);
+    await sleep(400);
+    const e5h = readAcpLedger().accounts.m1 ?? {};
+    const cool5hH = ((e5h.quotaCooldowns?.["3p"] ?? 0) - Date.now()) / 3_600_000;
+    const saw5h = messages.some((m) => m.method === "thread/delta" &&
+      m.params?.threadId === "t-quota-3p-5h" &&
+      JSON.stringify(m.params?.deltas ?? []).includes("usage limit reached"));
+    check("models/third-party-usage-limit-text-cools-3p-and-moves",
+      cool5hH > 4.2 && cool5hH < 4.3 &&
+      !(e5h.quotaCooldowns?.gemini > Date.now()) &&
+      !saw5h &&
+      statuses("t-quota-3p-5h") === "completed" &&
+      acpNews("m2") + acpNews("m3") + acpNews("m4") ===
+        news5h.m2 + news5h.m3 + news5h.m4 + 1 &&
+      /move m1 → m[234] \(quota\)/u.test(
+        readFileSync(join(acpData, "acp-wrapper.log"), "utf8").slice(log5hOffset)),
+      `entry=${JSON.stringify(e5h)} cool5hH=${cool5hH} saw=${saw5h} ` +
+        `statuses=${statuses("t-quota-3p-5h")} news=${JSON.stringify(newsSnapshot())} before=${JSON.stringify(news5h)}`);
+    acpControl.modelsByLabel = savedModelsByLabel;
+    acpControl.modeByLabel = {};
+    writeAcpControl();
+  }
   acpControl.modeByLabel = {};
   writeAcpControl();
 

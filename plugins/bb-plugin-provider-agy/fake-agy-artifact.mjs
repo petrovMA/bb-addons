@@ -18,7 +18,7 @@
  * WHAT the bridge sent.
  */
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 
 const arg = (flag, fallback) =>
@@ -35,6 +35,30 @@ const REFUSAL =
   `be in /home/x/.gemini/antigravity-cli/brain/${conversationId}/`;
 
 const out = (v) => process.stdout.write(`${JSON.stringify(v)}\n`);
+
+if (
+  process.argv.includes("-p") &&
+  process.argv[process.argv.indexOf("-p") + 1] === "/usage"
+) {
+  const homeLabel = basename(process.env.HOME ?? "");
+  let ctl = {};
+  if (process.env.AGY_FAKE_CONTROL) {
+    try {
+      ctl = JSON.parse(readFileSync(process.env.AGY_FAKE_CONTROL, "utf8"));
+    } catch {}
+  }
+  const usageMap =
+    ctl.usageByLabel ?? JSON.parse(process.env.AGY_FAKE_USAGE_BY_LABEL ?? "null");
+  if ((ctl.recordUsageProbe === true || process.env.AGY_FAKE_RECORD_USAGE_PROBE === "1") && process.env.AGY_FAKE_TRANSCRIPT) {
+    appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __usage: true })}\n`);
+  }
+  const payload =
+    usageMap !== null && typeof usageMap === "object" && usageMap[homeLabel] !== undefined
+      ? usageMap[homeLabel]
+      : {};
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  process.exit(0);
+}
 
 // `agy models`: like real agy, --gemini-dir is only valid on `agy acp` —
 // with `models` it prints usage to stderr and exits 2; the catalog itself

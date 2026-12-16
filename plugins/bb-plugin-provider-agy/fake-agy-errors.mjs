@@ -61,7 +61,7 @@
  * WHAT the bridge sent.
  */
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 // Account-specific modes reproduce failures across multiple child generations.
@@ -78,6 +78,29 @@ const model = process.argv.includes("--model")
   ? process.argv[process.argv.indexOf("--model") + 1]
   : "fake-model";
 const transcript = process.env.AGY_FAKE_TRANSCRIPT ?? "/dev/null";
+
+if (
+  process.argv.includes("-p") &&
+  process.argv[process.argv.indexOf("-p") + 1] === "/usage"
+) {
+  let ctl = {};
+  if (process.env.AGY_FAKE_CONTROL) {
+    try {
+      ctl = JSON.parse(readFileSync(process.env.AGY_FAKE_CONTROL, "utf8"));
+    } catch {}
+  }
+  const usageMap =
+    ctl.usageByLabel ?? JSON.parse(process.env.AGY_FAKE_USAGE_BY_LABEL ?? "null");
+  if ((ctl.recordUsageProbe === true || process.env.AGY_FAKE_RECORD_USAGE_PROBE === "1") && process.env.AGY_FAKE_TRANSCRIPT) {
+    appendFileSync(transcript, `${JSON.stringify({ home: homeLabel, __usage: true })}\n`);
+  }
+  const payload =
+    usageMap !== null && typeof usageMap === "object" && usageMap[homeLabel] !== undefined
+      ? usageMap[homeLabel]
+      : {};
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  process.exit(0);
+}
 
 const QUOTA =
   "⚠ Individual quota reached. Please upgrade your subscription to " +

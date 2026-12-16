@@ -27,6 +27,7 @@ const child = spawn("/usr/bin/node", [shim, "acp"], {
   stdio: ["pipe", "pipe", "inherit"],
   env: {
     ...process.env,
+    AGY_SHIM_ADMISSION_MODE: "direct",
     AGY_SHIM_REAL_BIN: bin,
     AGY_SHIM_EVENTS: eventsFile,
     AGY_SHIM_THREAD_ID: "shim-replay-test",
@@ -170,6 +171,7 @@ const parent = spawn(process.execPath, [parentScript], {
   stdio: ["pipe", "pipe", "inherit"],
   env: {
     ...process.env,
+    AGY_SHIM_ADMISSION_MODE: "direct",
     AGY_SHIM_REAL_BIN: bin,
     AGY_SHIM_EVENTS: eventsFile,
     AGY_SHIM_CONTROL: ctlOrphan,
@@ -202,6 +204,7 @@ const termShim = spawn(process.execPath, [shim, "acp"], {
   stdio: ["pipe", "ignore", "inherit"],
   env: {
     ...process.env,
+    AGY_SHIM_ADMISSION_MODE: "direct",
     AGY_SHIM_REAL_BIN: bin,
     AGY_SHIM_EVENTS: eventsFile,
     AGY_SHIM_CONTROL: ctlTerm,

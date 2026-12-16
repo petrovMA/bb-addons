@@ -37,13 +37,13 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
-  accountsStatePath,
   checkpoint,
   isSatellite,
   readAccountsState,
   readInstallsRegistry,
   resolveInstallArg,
-  writeJsonAtomic,
+  updateAccountInstall,
+  withAccountsLock,
 } from "./install-lib.mjs";
 
 const args = process.argv.slice(2);
@@ -85,23 +85,7 @@ if (!binding.ok) {
   fail(binding.reason);
 }
 
-const statePath = accountsStatePath(dataDir);
-const writeBinding = (label, field) => {
-  const state = readAccountsState(dataDir);
-  if (!Object.hasOwn(state.accounts, label)) {
-    state.accounts[label] = {
-      cooldownUntilMs: 0,
-      lastUsedMs: 0,
-      lastError: null,
-    };
-  }
-  if (field === null) {
-    delete state.accounts[label].install;
-  } else {
-    state.accounts[label].install = field;
-  }
-  writeJsonAtomic(statePath, state);
-};
+const writeBinding = (label, field, options) => updateAccountInstall(dataDir, label, field, options);
 
 // §4.3 rebind: atomic temp+rename rewrite of the shared file; "default"
 // removes the property. New launches only — running sessions keep the
@@ -126,7 +110,11 @@ if (rebind) {
   ) {
     fail(`label ${label} is not a pool account`);
   }
-  writeBinding(label, binding.field);
+  try {
+    writeBinding(label, binding.field, { requireExisting: true });
+  } catch (error) {
+    fail(error.message);
+  }
   checkpoint("rebound");
   const onDisk = readAccountsState(dataDir).accounts[label]?.install;
   const recorded = onDisk ?? "default";
@@ -214,7 +202,7 @@ if (flag("--opencode")) {
  * rewritten up to 3 times when a concurrent save wipes it, then rolled
  * back (a bound account left unbound would run the wrong binary).
  */
-function importBoundAccount(label, refreshToken) {
+function importAccount(label, refreshToken) {
   const stagingDir = join(dataDir, `.import-${label}`);
   const accountDir = join(dataDir, "accounts", label);
   const destToken = join(
@@ -232,87 +220,73 @@ function importBoundAccount(label, refreshToken) {
   const priorTokenBytes = existsSync(destToken)
     ? readFileSync(destToken)
     : null;
-  const initialAccountsState = readAccountsState(dataDir);
-  const hadPriorStateEntry = Object.hasOwn(initialAccountsState.accounts, label);
-  const priorStateEntry = hadPriorStateEntry
-    ? structuredClone(initialAccountsState.accounts[label])
-    : undefined;
+  const previousInstall = readAccountsState(dataDir).accounts[label]?.install ?? null;
   const rollback = () => {
-    if (keptHome) {
-      if (priorTokenBytes !== null) {
-        try {
-          mkdirSync(dirname(destToken), { recursive: true });
-          writeFileSync(destToken, priorTokenBytes, { mode: 0o600 });
-        } catch {}
-      } else {
-        rmSync(destToken, { force: true });
-      }
-    } else {
-      rmSync(accountDir, { recursive: true, force: true });
-    }
-    const state = readAccountsState(dataDir);
-    if (hadPriorStateEntry) {
-      state.accounts[label] = priorStateEntry;
-    } else {
-      delete state.accounts[label];
-    }
-    try {
-      writeJsonAtomic(statePath, state);
-    } catch {}
-    checkpoint("rolled-back");
+    const rolledBack = withAccountsLock(dataDir, (dir) => {
+      if (Object.hasOwn(readAccountsState(dir).accounts, label)) return false;
+      if (!keptHome) rmSync(accountDir, { recursive: true, force: true });
+      else if (priorTokenBytes !== null) writeFileSync(destToken, priorTokenBytes, { mode: 0o600 });
+      else rmSync(destToken, { force: true });
+      return true;
+    });
+    if (rolledBack) checkpoint("rolled-back");
+    return rolledBack;
   };
-  rmSync(stagingDir, { recursive: true, force: true });
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  mkdirSync(stagingDir, { mode: 0o700 });
   try {
     writeAccountHome(label, refreshToken, stagingDir);
     checkpoint("staged");
-    writeBinding(label, binding.field);
-    checkpoint("bound");
-    if (readAccountsState(dataDir).accounts[label]?.install !== binding.field) {
-      rmSync(stagingDir, { recursive: true, force: true });
-      return "binding write did not survive (pre-rename)";
+    const install = binding.field ?? previousInstall;
+    if (binding.field !== null) {
+      writeBinding(label, install, { expectedInstall: previousInstall });
+      checkpoint("bound");
+      if (readAccountsState(dataDir).accounts[label]?.install !== install) {
+        return "binding write did not survive (pre-rename)";
+      }
     }
     checkpoint("pre-rename");
-    if (existsSync(accountDir)) {
-      // A home the operator started early (a `proxy` file, an overwrite
-      // target): keep it — dropping it would lose files the unbound
-      // import path preserves. The token file is what makes the account
-      // visible to listAccounts, and it lands atomically here, after
-      // the binding was already verified on disk.
-      keptHome = true;
-      mkdirSync(dirname(destToken), { recursive: true });
-      renameSync(
-        join(stagingDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-        destToken,
-      );
-      visible = true;
-      rmSync(stagingDir, { recursive: true, force: true });
-    } else {
-      renameSync(stagingDir, accountDir);
-      visible = true;
-    }
+    writeBinding(label, install, {
+      expectedInstall: install,
+      skipMissingDefault: true,
+      publish: () => {
+        if (existsSync(destToken) && !overwrite) throw new Error("account already imported");
+        if (existsSync(accountDir)) {
+          keptHome = true;
+          mkdirSync(dirname(destToken), { recursive: true, mode: 0o700 });
+          renameSync(join(stagingDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"), destToken);
+        } else {
+          mkdirSync(join(dataDir, "accounts"), { recursive: true, mode: 0o700 });
+          renameSync(stagingDir, accountDir);
+        }
+        visible = true;
+      },
+    });
     checkpoint("post-rename");
-    let bound = readAccountsState(dataDir).accounts[label]?.install === binding.field;
+    let bound = (readAccountsState(dataDir).accounts[label]?.install ?? null) === install;
     for (let attempt = 0; !bound && attempt < 3; attempt += 1) {
-      writeBinding(label, binding.field);
+      writeBinding(label, install, { repairMissing: true });
       checkpoint(`rewrite-${attempt + 1}`);
-      bound = readAccountsState(dataDir).accounts[label]?.install === binding.field;
+      bound = (readAccountsState(dataDir).accounts[label]?.install ?? null) === install;
     }
     if (!bound) {
-      rollback();
-      return "binding lost to concurrent accounts-state.json writes; account rolled back";
+      const rolledBack = rollback();
+      return rolledBack ? "binding lost to concurrent accounts-state.json writes; account rolled back" :
+        "install binding changed during verification";
     }
     checkpoint("done");
     return null;
   } catch (e) {
-    rmSync(stagingDir, { recursive: true, force: true });
     if (visible) {
       // §11 п.10в: the command's exit states are exactly "bound and
       // verified" or "rolled back" — an io error mid-verification may not
       // leave a visible account without its binding either.
-      rollback();
-      return `binding verification failed (${e.message}); account rolled back`;
+      const rolledBack = rollback();
+      return `binding verification failed (${e.message})${rolledBack ? "; account rolled back" : ""}`;
     }
     return e.message;
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
   }
 }
 
@@ -338,14 +312,10 @@ for (const [label, refreshToken, proxy] of jobs) {
       }
       continue;
     }
-    if (binding.field !== null) {
-      const error = importBoundAccount(label, refreshToken);
-      if (error !== null) {
-        console.log(`FAIL ${label}: ${error}`);
-        continue;
-      }
-    } else {
-      writeAccountHome(label, refreshToken);
+    const error = importAccount(label, refreshToken);
+    if (error !== null) {
+      console.log(`FAIL ${label}: ${error}`);
+      continue;
     }
     if (proxy) {
       writeFileSync(join(dataDir, "accounts", label, "proxy"), `${proxy.trim()}\n`, { encoding: "utf8", mode: 0o600 });

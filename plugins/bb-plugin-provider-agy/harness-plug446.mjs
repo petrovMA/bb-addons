@@ -180,6 +180,7 @@ function spawnShim(layout, { threadId, nonce = "nonce", controlName, realBin, pr
   writeFileSync(controlFile, "");
   const env = {
     ...process.env,
+    AGY_SHIM_ADMISSION_MODE: "direct",
     AGY_SHIM_REAL_BIN: realBin,
     AGY_SHIM_EVENTS: layout.eventsFile,
     AGY_SHIM_CONTROL: controlFile,
@@ -247,6 +248,7 @@ setInterval(() => {}, 1000);
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...process.env,
+      AGY_SHIM_ADMISSION_MODE: "direct",
       AGY_SHIM_REAL_BIN: realBin,
       AGY_SHIM_EVENTS: layout.eventsFile,
       AGY_SHIM_CONTROL: controlFile,
